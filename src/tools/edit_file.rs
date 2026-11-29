@@ -1,22 +1,55 @@
 use std::fs;
 
-/// Edits a file by replacing all occurrences of a string with a new one.
-///
-/// # Arguments
-///
-/// * `path` - The path to the file to edit.
-/// * `old_str` - The string to be replaced.
-/// * `new_str` - The new string to replace with.
-///
+/// Replace an exact string once. Fails when the text is missing or ambiguous.
+#[allow(dead_code)]
 pub fn edit_file(path: &str, old_str: &str, new_str: &str) -> Result<String, String> {
-    // Read the file's content into a string.
-    let content = fs::read_to_string(&path).map_err(|e| format!("Faield to read File : {}", e))?;
+    edit_file_with(path, old_str, new_str, false)
+}
 
-    // Replace the old string with the new one.
-    let new_content = content.replace(old_str, new_str);
+/// Replace an exact string in a file.
+///
+/// * missing text is an error (with a hint)
+/// * multiple matches are an error unless `replace_all` is set
+pub fn edit_file_with(
+    path: &str,
+    old_str: &str,
+    new_str: &str,
+    replace_all: bool,
+) -> Result<String, String> {
+    if path.trim().is_empty() {
+        return Err("path is required".to_string());
+    }
+    if old_str.is_empty() {
+        return Err("old_str must not be empty".to_string());
+    }
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
 
-    // Write the modified content back to the file.
-    fs::write(&path, new_content).map_err(|e| format!("Failed to write file: {}", e))?;
+    let count = content.matches(old_str).count();
+    if count == 0 {
+        return Err(format!(
+            "old_str was not found in '{}'. Read the file and copy the exact text, including whitespace.",
+            path
+        ));
+    }
+    if count > 1 && !replace_all {
+        return Err(format!(
+            "old_str appears {} times in '{}'. Include more surrounding context or set replace_all=true.",
+            count, path
+        ));
+    }
 
-    Ok(format!("Successfully edited file  {}", path))
+    let updated = if replace_all {
+        content.replace(old_str, new_str)
+    } else {
+        content.replacen(old_str, new_str, 1)
+    };
+    fs::write(path, updated).map_err(|e| format!("failed to write '{}': {}", path, e))?;
+
+    Ok(format!(
+        "Edited {} ({} replacement{})",
+        path,
+        if replace_all { count } else { 1 },
+        if replace_all && count != 1 { "s" } else { "" }
+    ))
 }

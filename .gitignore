@@ -2,7 +2,13 @@
 AGENTS.md
 # test files created while testing
 *.py
+!scripts/*.py
 todo.md
 .claude
 logo.idea
 .mcp.json
+.termx/
+/sessions/
+
+__pycache__/
+*.pyc

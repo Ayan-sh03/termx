@@ -1,66 +1,66 @@
+/// Clip a string to `max` characters (never splits a UTF-8 code point).
 pub fn clip(s: &str, max: usize) -> String {
-    if s.len() <= max {
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
         return s.to_string();
     }
-    let mut out = s[..max].to_string();
+    let mut out: String = s.chars().take(max).collect();
     out.push_str("… [truncated]");
+    out
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
     out
 }
 
 pub fn display_diff_side_by_side(old_str: &str, new_str: &str) {
     let old_lines: Vec<&str> = old_str.lines().collect();
     let new_lines: Vec<&str> = new_str.lines().collect();
+    let max_lines = old_lines.len().max(new_lines.len()).min(12);
+    let left_width = old_lines
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(3, 60);
 
-    let max_lines = old_lines.len().max(new_lines.len()).min(10);
-
-    // Calculate max width for left column (cap at 50 for readability)
-    let left_width = old_lines.iter().map(|l| l.len()).max().unwrap_or(0).min(50);
-
-    println!("\u{001b}[36m╭─ Changes\u{001b}[0m");
-    println!(
-        "\u{001b}[90m│ {:width$} │ \u{001b}[0m",
-        "Before",
-        width = left_width
-    );
-    println!(
-        "\u{001b}[90m│ {:width$} │ After\u{001b}[0m",
-        "",
-        width = left_width
-    );
-    println!(
-        "\u{001b}[36m├─{:─<width$}─┼─\u{001b}[0m",
-        "",
-        width = left_width
-    );
-
+    println!("\x1b[36m╭─ changes\x1b[0m");
     for i in 0..max_lines {
-        let old_line = old_lines.get(i).unwrap_or(&"");
-        let new_line = new_lines.get(i).unwrap_or(&"");
-
-        // Truncate if too long
-        let old_display = if old_line.len() > left_width {
-            format!("{}...", &old_line[..left_width - 3])
+        let old = old_lines.get(i).copied().unwrap_or("");
+        let new = new_lines.get(i).copied().unwrap_or("");
+        if old == new {
+            println!("\x1b[90m│ {}\x1b[0m", clip_chars(old, left_width));
         } else {
-            old_line.to_string()
-        };
-
-        let new_display = if new_line.len() > 50 {
-            format!("{}...", &new_line[..47])
-        } else {
-            new_line.to_string()
-        };
-
-        println!(
-            "\u{001b}[31m│ {:width$}\u{001b}[0m \u{001b}[90m│\u{001b}[0m \u{001b}[32m{}\u{001b}[0m",
-            old_display,
-            new_display,
-            width = left_width
-        );
+            if !old.is_empty() {
+                println!("\x1b[31m- {}\x1b[0m", clip_chars(old, left_width));
+            }
+            if !new.is_empty() {
+                println!("\x1b[32m+ {}\x1b[0m", clip_chars(new, left_width));
+            }
+        }
     }
-
     if old_lines.len() > max_lines || new_lines.len() > max_lines {
-        println!("\u{001b}[90m│ ... (truncated)\u{001b}[0m");
+        println!("\x1b[90m│ … (truncated)\x1b[0m");
     }
+    println!("\x1b[36m╰─\x1b[0m");
+}
 
-    println!("\u{001b}[36m╰─\u{001b}[0m");
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_is_utf8_safe() {
+        let text = "héllo wörld";
+        let clipped = clip(text, 3);
+        assert!(clipped.starts_with("hél"));
+        assert!(clipped.contains("truncated"));
+    }
 }

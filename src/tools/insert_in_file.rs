@@ -1,33 +1,41 @@
 use std::fs;
-/// Inserts content at a specific location in a file.
-///
-/// # Arguments
-///
-/// * `path` - The path to the file.
-/// * `anchor` - A unique string in the file to locate the insertion point.
-/// * `content` - The content to insert.
-/// * `position` - "before" or "after" the anchor.
-///
+
+/// Insert content before or after a unique anchor string.
 pub fn insert_in_file(
     path: &str,
     anchor: &str,
     content: &str,
     position: &str,
 ) -> Result<String, String> {
+    if path.trim().is_empty() {
+        return Err("path is required".to_string());
+    }
+    if anchor.is_empty() {
+        return Err("anchor must not be empty".to_string());
+    }
     let file_content =
-        fs::read_to_string(&path).map_err(|e| format!("Failed to read file: {}", e))?;
+        fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
 
-    if !file_content.contains(anchor) {
-        return Err(format!("Anchor '{}' not found in file", anchor));
+    let count = file_content.matches(anchor).count();
+    if count == 0 {
+        return Err(format!("anchor '{}' not found in '{}'", anchor, path));
+    }
+    if count > 1 {
+        return Err(format!(
+            "anchor '{}' appears {} times in '{}'; use a more specific anchor",
+            anchor, count, path
+        ));
     }
 
-    let new_content = match position {
-        "before" => file_content.replace(anchor, &format!("{}\n{}", content, anchor)),
-        "after" => file_content.replace(anchor, &format!("{}\n{}", anchor, content)),
-        _ => return Err("Position must be 'before' or 'after'".to_string()),
+    let insertion = match position {
+        "before" => format!("{}\n{}", content.trim_end_matches('\n'), anchor),
+        "after" => format!("{}\n{}", anchor, content.trim_start_matches('\n')),
+        _ => return Err("position must be 'before' or 'after'".to_string()),
     };
-
-    fs::write(&path, new_content).map_err(|e| format!("Failed to write file: {}", e))?;
-
-    Ok(format!("Successfully inserted content in {}", path))
+    let new_content = file_content.replacen(anchor, &insertion, 1);
+    fs::write(path, new_content).map_err(|e| format!("failed to write '{}': {}", path, e))?;
+    Ok(format!(
+        "Inserted content {} '{}' in {}",
+        position, anchor, path
+    ))
 }

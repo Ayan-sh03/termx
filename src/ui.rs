@@ -1,0 +1,205 @@
+use std::io::{self, IsTerminal};
+use std::sync::OnceLock;
+
+static COLOR: OnceLock<bool> = OnceLock::new();
+
+/// Initialise colour support once at startup.
+pub fn init(no_color: bool, config_color: Option<bool>) {
+    let enabled = if no_color {
+        false
+    } else if let Some(force) = config_color {
+        force
+    } else if std::env::var_os("NO_COLOR").is_some() {
+        false
+    } else {
+        io::stdout().is_terminal()
+    };
+    let _ = COLOR.set(enabled);
+}
+
+fn color() -> bool {
+    *COLOR.get().unwrap_or(&false)
+}
+
+pub fn paint(text: impl AsRef<str>, code: &str) -> String {
+    if color() {
+        format!("\x1b[{}m{}\x1b[0m", code, text.as_ref())
+    } else {
+        text.as_ref().to_string()
+    }
+}
+
+pub fn bold(text: impl AsRef<str>) -> String {
+    paint(text, "1")
+}
+pub fn dim(text: impl AsRef<str>) -> String {
+    paint(text, "90")
+}
+pub fn cyan(text: impl AsRef<str>) -> String {
+    paint(text, "96")
+}
+pub fn green(text: impl AsRef<str>) -> String {
+    paint(text, "92")
+}
+pub fn yellow(text: impl AsRef<str>) -> String {
+    paint(text, "93")
+}
+pub fn red(text: impl AsRef<str>) -> String {
+    paint(text, "91")
+}
+pub fn magenta(text: impl AsRef<str>) -> String {
+    paint(text, "95")
+}
+
+pub fn info(message: impl AsRef<str>) {
+    println!("{}", dim(message.as_ref()));
+}
+
+pub fn warn(message: impl AsRef<str>) {
+    eprintln!("{} {}", yellow("warning:"), message.as_ref());
+}
+
+pub fn error(message: impl AsRef<str>) {
+    eprintln!("{} {}", red("error:"), message.as_ref());
+}
+
+pub fn banner(model: &str, session_id: &str, cwd: &str, permission: &str) {
+    let short_id = &session_id[..session_id.len().min(8)];
+    println!(
+        "{} {}",
+        cyan("termx"),
+        dim(format!("v{}", crate::cli::VERSION))
+    );
+    println!("{}  {}", dim("model"), bold(model),);
+    println!(
+        "{}  {}  {}  {}",
+        dim("session"),
+        short_id,
+        dim("·"),
+        dim(permission)
+    );
+    println!("{}  {}", dim("cwd"), cwd);
+    println!(
+        "{}",
+        dim("Type /help for commands, !<cmd> for shell, @<file> for context.")
+    );
+    println!();
+}
+
+pub fn format_tool_start(name: &str, summary: &str) -> String {
+    if summary.is_empty() {
+        format!("{} {}", magenta("▌"), bold(name))
+    } else {
+        format!("{} {} {}", magenta("▌"), bold(name), dim(summary))
+    }
+}
+
+pub fn format_tool_end(output: &str, is_error: bool) -> String {
+    let preview = preview_lines(output, 6);
+    if preview.trim().is_empty() {
+        return String::new();
+    }
+    preview
+        .lines()
+        .map(|line| {
+            if is_error {
+                red(format!("  {}", line))
+            } else {
+                dim(format!("  {}", line))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Summarise tool arguments for the console.
+pub fn args_summary(name: &str, args: &serde_json::Value) -> String {
+    let get = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    match name {
+        "bash" | "run_shell" => truncate(get("command"), 90),
+        "read_file" | "write_file" | "edit_file" | "insert_in_file" | "list_dir" => {
+            truncate(get("path"), 90)
+        }
+        "grep" | "search_in_files" => {
+            let path = get("path");
+            format!(
+                "{} {}",
+                truncate(get("pattern"), 60),
+                dim(if path.is_empty() { "." } else { path })
+            )
+        }
+        "glob" => format!("{} {}", truncate(get("pattern"), 60), dim(get("path"))),
+        "webfetch" => truncate(get("url"), 90),
+        "websearch" => truncate(get("query"), 80),
+        "skill" => {
+            let id = args
+                .get("id")
+                .or_else(|| args.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            truncate(id, 40)
+        }
+        "apply_patch" => {
+            let first = args
+                .get("patch")
+                .and_then(|v| v.as_str())
+                .and_then(|p| {
+                    p.lines()
+                        .find(|l| l.trim_start().starts_with("*** ") && !l.starts_with("*** Begin"))
+                        .map(|l| l.trim().to_string())
+                })
+                .unwrap_or_default();
+            truncate(&first, 80)
+        }
+        "task" => format!(
+            "{} · {} · {}",
+            truncate(get("subagent_type"), 20),
+            truncate(get("description"), 40),
+            truncate(get("prompt"), 80)
+        ),
+        "todowrite" => {
+            let count = args
+                .get("todos")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            format!("{} items", count)
+        }
+        _ => String::new(),
+    }
+}
+
+pub fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+pub fn preview_lines(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max {
+        return text.to_string();
+    }
+    let mut out = lines[..max].join("\n");
+    out.push_str(&format!("\n… ({} more lines)", lines.len() - max));
+    out
+}
+
+pub fn format_usage(usage: &crate::types::Usage) -> String {
+    if usage.is_zero() {
+        return "n/a".to_string();
+    }
+    format!(
+        "{} in / {} out / {} total ({} requests)",
+        usage.prompt_tokens, usage.completion_tokens, usage.total_tokens, usage.requests
+    )
+}
+
+pub fn clear_screen() {
+    print!("\x1b[2J\x1b[H");
+    use std::io::Write;
+    let _ = io::stdout().flush();
+}

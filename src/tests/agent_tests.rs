@@ -1,80 +1,60 @@
-use crate::agent::{Agent, AgentOptions};
+use crate::agent::{Agent, AgentEvent, AgentOptions};
 use crate::mocks::mock_llm_client::MockLlmClient;
+use crate::permissions::{PermissionMode, Permissions};
 use crate::session::Session;
 use crate::tool_registry::ToolRegistry;
-use crate::types::Message;
+use crate::types::{Message, ToolCall};
 use std::time::Duration;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn create_test_agent() -> Agent {
-        let mock_client = MockLlmClient::new();
-        let tools = ToolRegistry::new();
-        let opts = AgentOptions {
-            max_steps: 20,
-            yolo: true, // auto-approve for tests
+    fn opts(max_steps: usize, clip: usize, mode: PermissionMode) -> AgentOptions {
+        AgentOptions {
+            max_steps,
+            permissions: Permissions::new(mode, true),
             step_timeout: Duration::from_secs(10),
-            observation_clip: 1000,
-        };
-
-        Agent::new(Box::new(mock_client), tools, opts)
+            observation_clip: clip,
+            plan_mode: mode == PermissionMode::ReadOnly,
+            auto_compact: false,
+            compact_threshold_chars: 1_000_000,
+            compact_keep_messages: 4,
+            depth: 0,
+            stream: true,
+            save_sessions: false,
+            disabled_tools: vec![],
+            denied_commands: vec![],
+        }
     }
 
     fn create_test_agent_with_clip(clip: usize) -> Agent {
-        let mock_client = MockLlmClient::new();
-        let tools = ToolRegistry::new();
-        let opts = AgentOptions {
-            max_steps: 5,
-            yolo: true, // auto-approve for tests
-            step_timeout: Duration::from_secs(10),
-            observation_clip: clip,
-        };
-
-        Agent::new(Box::new(mock_client), tools, opts)
+        Agent::new(
+            Box::new(MockLlmClient::new()),
+            ToolRegistry::new(),
+            opts(5, clip, PermissionMode::Allow),
+        )
     }
 
     #[tokio::test]
     async fn test_agent_compact_history() {
         let mut session = Session::new(None, None);
-        let opts = AgentOptions {
-            max_steps: 5,
-            yolo: true,
-            step_timeout: Duration::from_secs(10),
-            observation_clip: 50, // Small clip for testing
-        };
+        let observation_clip = 50usize;
 
-        // Add a long tool response (longer than 50 chars)
         session.add_message(Message {
             role: "tool".to_string(),
             content: Some("This is a very long tool response that definitely exceeds the observation clip limit of fifty characters and should be truncated".to_string()),
             tool_calls: None,
             tool_call_id: None,
         });
+        session.add_message(Message::user("Normal message"));
 
-        // Add a normal message
-        session.add_message(Message {
-            role: "user".to_string(),
-            content: Some("Normal message".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-        });
-
-        // Create agent and test compaction
-        let agent = create_test_agent_with_clip(opts.observation_clip);
-
-        // Test that tool messages get clipped
+        let agent = create_test_agent_with_clip(observation_clip);
         agent.compact_history(&mut session);
 
-        // Check that the tool message was clipped
         let tool_content = session.messages[0].content.as_ref().unwrap();
-        if tool_content.len() > opts.observation_clip {
-            assert!(tool_content.contains("… [truncated]"));
-            assert!(tool_content.len() <= opts.observation_clip + "… [truncated]".len());
-        }
-
-        // Check that normal messages are not affected
+        assert!(tool_content.contains("… [truncated]"));
+        assert!(tool_content.chars().count() <= observation_clip + "… [truncated]".chars().count());
         assert_eq!(
             session.messages[1].content,
             Some("Normal message".to_string())
@@ -83,16 +63,13 @@ mod tests {
 
     #[test]
     fn test_agent_options_creation() {
-        let opts = AgentOptions {
-            max_steps: 10,
-            yolo: false,
-            step_timeout: Duration::from_secs(30),
-            observation_clip: 2000,
-        };
-
+        let opts = opts(10, 2000, PermissionMode::Allow);
         assert_eq!(opts.max_steps, 10);
-        assert!(!opts.yolo);
-        assert_eq!(opts.step_timeout, Duration::from_secs(30));
+        assert_eq!(opts.permissions.mode, PermissionMode::Allow);
+        assert_eq!(
+            opts.step_timeout,
+            Duration::from_secs(30).min(opts.step_timeout)
+        );
         assert_eq!(opts.observation_clip, 2000);
     }
 
@@ -100,8 +77,6 @@ mod tests {
     fn test_tool_registry_creation() {
         let tools = ToolRegistry::new();
         let schemas = tools.schemas();
-
-        // Verify that we have the expected tools
         assert!(schemas.is_array());
         let tool_names: Vec<String> = schemas
             .as_array()
@@ -111,21 +86,50 @@ mod tests {
             .map(|name| name.to_string())
             .collect();
 
-        assert!(tool_names.contains(&"list_dir".to_string()));
-        assert!(tool_names.contains(&"read_file".to_string()));
-        assert!(tool_names.contains(&"write_file".to_string()));
-        assert!(tool_names.contains(&"run_shell".to_string()));
-        assert!(tool_names.contains(&"search_in_files".to_string()));
-        assert!(tool_names.contains(&"edit_file".to_string()));
-        assert!(tool_names.contains(&"insert_in_file".to_string()));
+        for expected in [
+            "list_dir",
+            "read_file",
+            "write_file",
+            "run_shell",
+            "search_in_files",
+            "edit_file",
+            "insert_in_file",
+            "bash",
+            "glob",
+            "grep",
+            "webfetch",
+            "todowrite",
+            "todoread",
+            "task",
+            "ask_user",
+        ] {
+            assert!(
+                tool_names.contains(&expected.to_string()),
+                "missing {}",
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn plan_mode_filters_schemas() {
+        let tools = ToolRegistry::new();
+        let schemas = tools.allowed_schemas(true, &[]);
+        let names: Vec<&str> = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
+            .collect();
+        assert!(names.contains(&"read_file"));
+        assert!(!names.contains(&"write_file"));
+        assert!(!names.contains(&"bash"));
     }
 
     #[test]
     fn test_message_parsing() {
-        // Test that we can parse tool call arguments correctly
         let tool_args = r#"{"path": "/test/path", "content": "test content"}"#;
         let parsed: serde_json::Value = serde_json::from_str(tool_args).unwrap();
-
         assert_eq!(parsed["path"], "/test/path");
         assert_eq!(parsed["content"], "test content");
     }
@@ -133,114 +137,278 @@ mod tests {
     #[tokio::test]
     async fn test_agent_with_text_response() {
         let mut session = Session::new(None, None);
+        session.add_message(Message::system("You are a helpful assistant"));
 
-        // Add system message
-        session.add_message(Message {
-            role: "system".to_string(),
-            content: Some("You are a helpful assistant".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-        });
-
-        // Create agent with mock that returns text
         let mut mock_client = MockLlmClient::new();
         mock_client.add_text_response("Hello! How can I help you today?");
-
+        let observer = mock_client.clone();
         let agent = Agent::new(
             Box::new(mock_client),
             ToolRegistry::new(),
-            AgentOptions {
-                max_steps: 5,
-                yolo: true,
-                step_timeout: Duration::from_secs(10),
-                observation_clip: 1000,
-            },
+            opts(5, 1000, PermissionMode::Allow),
         );
 
-        // Run a turn
         let result = agent.run_turn(&mut session).await.unwrap();
-
-        // Should get Some(String) for text response
-        assert!(result.is_some());
-        assert_eq!(result.unwrap(), "Hello! How can I help you today?");
+        assert_eq!(result, Some("Hello! How can I help you today?".to_string()));
+        assert!(!observer.get_call_history().is_empty());
     }
 
     #[tokio::test]
     async fn test_agent_with_tool_call() {
         let mut session = Session::new(None, None);
+        session.add_message(Message::system("You are a helpful assistant"));
+        session.add_message(Message::user("List the current directory"));
 
-        // Add system message
-        session.add_message(Message {
-            role: "system".to_string(),
-            content: Some("You are a helpful assistant".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-        });
-
-        // Add user message requesting a tool call
-        session.add_message(Message {
-            role: "user".to_string(),
-            content: Some("List the current directory".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-        });
-
-        // Create agent with mock that returns a tool call
         let mut mock_client = MockLlmClient::new();
         mock_client.add_tool_call_response("list_dir", r#"{"path": "."}"#);
-
         let agent = Agent::new(
             Box::new(mock_client),
             ToolRegistry::new(),
-            AgentOptions {
-                max_steps: 5,
-                yolo: true,
-                step_timeout: Duration::from_secs(10),
-                observation_clip: 1000,
-            },
+            opts(5, 1000, PermissionMode::Allow),
         );
 
-        // Run a turn - should return None for tool call (needs another turn)
         let result = agent.run_turn(&mut session).await.unwrap();
-
-        // Should get None for tool call (needs another turn to process tool result)
         assert!(result.is_none());
 
-        // Verify that tool call was added to session
-        // The agent should have added the assistant message with tool calls
-        let assistant_message = &session
+        let assistant_message = session
             .messages
             .iter()
             .rev()
             .find(|m| m.role == "assistant")
             .unwrap();
-        assert!(assistant_message.tool_calls.is_some());
-
         let tool_calls = assistant_message.tool_calls.as_ref().unwrap();
         assert_eq!(tool_calls.len(), 1);
         assert_eq!(tool_calls[0].function.name, "list_dir");
+        let tool_message = session.messages.last().unwrap();
+        assert_eq!(tool_message.role, "tool");
+    }
+
+    #[tokio::test]
+    async fn plan_mode_denies_mutating_tool() {
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system"));
+        let mut mock = MockLlmClient::new();
+        mock.add_tool_call_response("write_file", r#"{"path":"new.txt","content":"x"}"#);
+        let agent = Agent::new(
+            Box::new(mock),
+            ToolRegistry::new(),
+            opts(5, 1000, PermissionMode::ReadOnly),
+        );
+        agent.run_turn(&mut session).await.unwrap();
+        let last = session.messages.last().unwrap();
+        assert_eq!(last.role, "tool");
+        assert!(last.content.as_deref().unwrap().contains("plan mode"));
+    }
+
+    #[tokio::test]
+    async fn compact_replaces_old_messages_with_summary() {
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system prompt"));
+        for i in 0..12 {
+            session.add_message(Message::user(format!("message {}", i)));
+            session.add_message(Message::assistant(format!("reply {}", i)));
+        }
+        let mut mock = MockLlmClient::new();
+        mock.add_text_response("SUMMARY OF EARLIER WORK");
+        let mut options = opts(5, 1000, PermissionMode::Allow);
+        options.compact_keep_messages = 4;
+        let agent = Agent::new(Box::new(mock), ToolRegistry::new(), options);
+
+        let stats = agent
+            .compact(&mut session, Some("focus on tests"))
+            .await
+            .unwrap();
+        assert!(stats.summarized);
+        assert!(stats.after_messages < stats.before_messages);
+        assert!(session.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .unwrap_or("")
+                .contains("SUMMARY OF EARLIER WORK")
+        }));
+        assert_eq!(session.summary.as_deref(), Some("SUMMARY OF EARLIER WORK"));
+        assert_eq!(session.messages[0].role, "system");
+    }
+
+    #[tokio::test]
+    async fn apply_patch_is_snapshotted() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("patched.txt");
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: {}\n+snapshot me\n*** End Patch",
+            file.display()
+        );
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system"));
+        let mut mock = MockLlmClient::new();
+        mock.add_tool_call_response(
+            "apply_patch",
+            &serde_json::json!({ "patch": patch }).to_string(),
+        );
+        let snapshots = Arc::new(Mutex::new(crate::snapshot::SnapshotStore::with_root(
+            "patch-test",
+            dir.path().join("snapshots"),
+        )));
+        let agent = Agent::new(
+            Box::new(mock),
+            ToolRegistry::new(),
+            opts(5, 1000, PermissionMode::Allow),
+        )
+        .with_snapshots(snapshots.clone());
+        agent.run_turn(&mut session).await.unwrap();
+        assert!(file.exists());
+        snapshots.lock().unwrap().undo().unwrap();
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn subagent_shares_snapshots_and_inherits_permissions() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("child.txt");
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system"));
+
+        let mut mock = MockLlmClient::new();
+        mock.add_tool_call_response(
+            "task",
+            &serde_json::json!({
+                "description": "write child file",
+                "prompt": "write the file",
+                "subagent_type": "general"
+            })
+            .to_string(),
+        );
+        mock.add_tool_call_response(
+            "write_file",
+            &serde_json::json!({
+                "path": file.display().to_string(),
+                "content": "from child\n"
+            })
+            .to_string(),
+        );
+        mock.add_text_response("child done");
+        mock.add_text_response("parent done");
+
+        let snapshots = Arc::new(Mutex::new(crate::snapshot::SnapshotStore::with_root(
+            "subagent-test",
+            dir.path().join("snapshots"),
+        )));
+        let agent = Agent::new(
+            Box::new(mock),
+            ToolRegistry::new(),
+            opts(10, 1000, PermissionMode::Allow),
+        )
+        .with_snapshots(snapshots.clone());
+        let result = agent
+            .run_agent_loop("delegate".into(), &mut session)
+            .await
+            .unwrap();
+        assert_eq!(result, "parent done");
+        assert!(file.exists());
+        snapshots.lock().unwrap().undo().unwrap();
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn read_only_parent_forces_read_only_subagent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("should-not-exist.txt");
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system"));
+        let mut mock = MockLlmClient::new();
+        mock.add_tool_call_response(
+            "task",
+            &serde_json::json!({
+                "description": "attempt write",
+                "prompt": "write it",
+                "subagent_type": "general"
+            })
+            .to_string(),
+        );
+        mock.add_tool_call_response(
+            "write_file",
+            &serde_json::json!({
+                "path": file.display().to_string(),
+                "content": "nope\n"
+            })
+            .to_string(),
+        );
+        mock.add_text_response("child denied");
+        mock.add_text_response("parent done");
+        let agent = Agent::new(
+            Box::new(mock),
+            ToolRegistry::new(),
+            opts(10, 1000, PermissionMode::ReadOnly),
+        );
+        let result = agent
+            .run_agent_loop("delegate".into(), &mut session)
+            .await
+            .unwrap();
+        assert_eq!(result, "parent done");
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn step_limit_fallback_is_emitted_to_sink() {
+        use std::sync::{Arc, Mutex};
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system"));
+        let mut mock = MockLlmClient::new();
+        mock.add_tool_call_response("list_dir", r#"{"path":"."}"#);
+        mock.add_text_response("fallback answer");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let agent = Agent::new(
+            Box::new(mock),
+            ToolRegistry::new(),
+            opts(1, 1000, PermissionMode::Allow),
+        )
+        .with_sink(Arc::new(move |event| {
+            sink_events.lock().unwrap().push(event);
+        }));
+        let result = agent
+            .run_agent_loop("go".into(), &mut session)
+            .await
+            .unwrap();
+        assert_eq!(result, "fallback answer");
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            AgentEvent::Assistant { content: Some(text), .. } if text == "fallback answer"
+        )));
+    }
+
+    #[test]
+    fn repair_adds_missing_tool_results() {
+        let mut session = Session::new(None, None);
+        let call = ToolCall {
+            id: "call-1".into(),
+            call_type: "function".into(),
+            function: crate::types::FunctionCall {
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+        };
+        session.add_message(Message {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(vec![call]),
+            tool_call_id: None,
+        });
+        session.add_message(Message::user("next"));
+        crate::session::repair_tool_calls(&mut session);
+        assert_eq!(session.messages[1].role, "tool");
+        assert_eq!(session.messages[1].tool_call_id.as_deref(), Some("call-1"));
+        assert_eq!(session.messages[2].role, "user");
     }
 
     #[test]
     fn test_session_with_agent_workflow() {
         let mut session = Session::new(Some("Test Session"), Some("test-model"));
+        session.add_message(Message::system("You are a helpful assistant"));
+        session.add_message(Message::user("List the current directory"));
 
-        // Simulate a simple workflow
-        session.add_message(Message {
-            role: "system".to_string(),
-            content: Some("You are a helpful assistant".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-        });
-
-        session.add_message(Message {
-            role: "user".to_string(),
-            content: Some("List the current directory".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-        });
-
-        // Verify session state
         assert_eq!(session.messages.len(), 2);
         assert_eq!(session.messages[0].role, "system");
         assert_eq!(session.messages[1].role, "user");

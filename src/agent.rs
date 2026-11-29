@@ -1,361 +1,541 @@
-use crate::llm_client::LlmClient;
-use crate::session::Session;
-use crate::tool_registry::ToolRegistry;
-use crate::types::Message;
-use crate::utils::{clip, display_diff_side_by_side};
-use async_trait::async_trait;
-use serde_json::Value;
 use std::collections::HashSet;
-use std::io::{self, Write};
-use tokio::time::{Duration, timeout};
+use std::future::Future;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use async_trait::async_trait;
+use futures::future::join_all;
+use serde_json::Value;
+use tokio::time::timeout;
+
+use crate::cancel::Cancellation;
+use crate::llm_client::LlmClient;
+use crate::mcp::McpManager;
+use crate::permissions::{Decision, Permissions};
+use crate::session::Session;
+use crate::snapshot::SnapshotStore;
+use crate::tool_registry::ToolRegistry;
+use crate::tools::{self, ToolContext, ToolOutcome};
+use crate::types::{Message, Usage};
+use crate::utils::clip;
+
+pub type DeltaHandler = Arc<dyn for<'a> Fn(&'a str) + Send + Sync + 'static>;
 
 #[async_trait]
 pub trait LlmClientTrait {
-    async fn chat_once(&self, messages: &[Message], tools: &Value) -> anyhow::Result<Message>;
-    #[allow(dead_code)]
-    async fn chat_once_no_stream(
+    async fn chat_once_stream(
         &self,
         messages: &[Message],
-        // tools: &Value,
-    ) -> anyhow::Result<Message>;
+        tools: &Value,
+        on_delta: DeltaHandler,
+    ) -> Result<Message>;
+
+    async fn chat_once_buffered(&self, messages: &[Message], tools: &Value) -> Result<Message> {
+        self.chat_once_stream(messages, tools, Arc::new(|_| {}))
+            .await
+    }
+
+    async fn chat_once_no_stream(&self, messages: &[Message]) -> Result<Message>;
+
+    fn usage(&self) -> Usage {
+        Usage::default()
+    }
+
+    fn model(&self) -> String {
+        "unknown".to_string()
+    }
+
+    fn set_model(&self, _model: &str) {}
 }
 
-// Implement trait for real LlmClient
-#[async_trait]
-impl LlmClientTrait for LlmClient {
-    async fn chat_once(&self, messages: &[Message], tools: &Value) -> anyhow::Result<Message> {
-        self.chat_once(messages, tools).await
-    }
+#[derive(Clone, Debug)]
+pub enum AgentEvent {
+    TextDelta(String),
+    Assistant {
+        content: Option<String>,
+        streamed: bool,
+        tool_calls: usize,
+    },
+    ToolStart {
+        name: String,
+        args: Value,
+    },
+    ToolEnd {
+        name: String,
+        output: String,
+        is_error: bool,
+        duration_ms: u128,
+    },
+    Info(String),
+    Usage(Usage),
+    Compacted {
+        before_chars: usize,
+        after_chars: usize,
+        messages_removed: usize,
+    },
+}
 
-    async fn chat_once_no_stream(&self, messages: &[Message]) -> anyhow::Result<Message> {
-        self.chat_once_no_stream(messages).await
-    }
+pub type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
+
+pub fn noop_sink() -> EventSink {
+    Arc::new(|_| {})
 }
 
 #[derive(Clone)]
 pub struct AgentOptions {
     pub max_steps: usize,
-    pub yolo: bool, // auto-approve tools
+    pub permissions: Permissions,
     pub step_timeout: Duration,
-    pub observation_clip: usize, // chars per tool output
+    pub observation_clip: usize,
+    pub plan_mode: bool,
+    pub auto_compact: bool,
+    pub compact_threshold_chars: usize,
+    pub compact_keep_messages: usize,
+    pub depth: usize,
+    pub stream: bool,
+    pub save_sessions: bool,
+    pub disabled_tools: Vec<String>,
+    pub denied_commands: Vec<String>,
+}
+
+impl Default for AgentOptions {
+    fn default() -> Self {
+        Self {
+            max_steps: 50,
+            permissions: Permissions::default(),
+            step_timeout: Duration::from_secs(120),
+            observation_clip: 12_000,
+            plan_mode: false,
+            auto_compact: true,
+            compact_threshold_chars: 180_000,
+            compact_keep_messages: 8,
+            depth: 0,
+            stream: true,
+            save_sessions: true,
+            disabled_tools: Vec::new(),
+            denied_commands: Vec::new(),
+        }
+    }
 }
 
 pub struct Agent {
-    llm: Box<dyn LlmClientTrait + Send + Sync>,
+    llm: Arc<dyn LlmClientTrait + Send + Sync>,
     tools: ToolRegistry,
     opts: AgentOptions,
+    sink: EventSink,
+    cancel: Option<Arc<Cancellation>>,
+    snapshots: Option<Arc<Mutex<SnapshotStore>>>,
+    mcp: Option<Arc<Mutex<McpManager>>>,
+    usage_state: Mutex<Usage>,
+    auto_approve: AtomicBool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CompactionStats {
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub before_chars: usize,
+    pub after_chars: usize,
+    pub messages_removed: usize,
+    pub summarized: bool,
 }
 
 impl Agent {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new(
         llm: Box<dyn LlmClientTrait + Send + Sync>,
         tools: ToolRegistry,
         opts: AgentOptions,
     ) -> Self {
-        Self { llm, tools, opts }
+        Self::from_shared(Arc::from(llm), tools, opts)
     }
 
-    // Convenience constructor for real LlmClient
-    pub fn with_real_client(llm: LlmClient, tools: ToolRegistry, opts: AgentOptions) -> Self {
+    pub fn from_shared(
+        llm: Arc<dyn LlmClientTrait + Send + Sync>,
+        tools: ToolRegistry,
+        opts: AgentOptions,
+    ) -> Self {
+        let usage_state = Mutex::new(llm.usage());
         Self {
-            llm: Box::new(llm),
+            llm,
             tools,
             opts,
+            sink: noop_sink(),
+            cancel: None,
+            snapshots: None,
+            mcp: None,
+            usage_state,
+            auto_approve: AtomicBool::new(false),
         }
     }
 
-    // Compact older messages to keep context light. We do a simple heuristic:
-    // - Keep the last N messages untouched.
-    // - For older "tool" messages, clip content to a budget.
+    pub fn with_real_client(llm: LlmClient, tools: ToolRegistry, opts: AgentOptions) -> Self {
+        Self::from_shared(Arc::new(llm), tools, opts)
+    }
+
+    pub fn with_sink(mut self, sink: EventSink) -> Self {
+        self.sink = sink;
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: Arc<Cancellation>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    pub fn with_snapshots(mut self, snapshots: Arc<Mutex<SnapshotStore>>) -> Self {
+        self.snapshots = Some(snapshots);
+        self
+    }
+
+    pub fn set_snapshots(&mut self, snapshots: Option<Arc<Mutex<SnapshotStore>>>) {
+        self.snapshots = snapshots;
+    }
+
+    pub fn with_mcp(mut self, mcp: Option<Arc<Mutex<McpManager>>>) -> Self {
+        self.mcp = mcp;
+        self
+    }
+
+    pub fn options(&self) -> &AgentOptions {
+        &self.opts
+    }
+
+    pub fn options_mut(&mut self) -> &mut AgentOptions {
+        &mut self.opts
+    }
+
+    pub fn llm(&self) -> Arc<dyn LlmClientTrait + Send + Sync> {
+        self.llm.clone()
+    }
+
+    pub fn tools(&self) -> &ToolRegistry {
+        &self.tools
+    }
+
+    pub fn clear_auto_approve(&self) {
+        self.auto_approve.store(false, Ordering::Relaxed);
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        (self.sink)(event);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .map(|c| c.is_cancelled())
+            .unwrap_or(false)
+    }
+
+    /// Clip oversized tool observations so the context stays manageable.
     pub fn compact_history(&self, session: &mut Session) {
-        // Example heuristic: clip any tool message content longer than budget.
-        for m in session.messages.iter_mut() {
-            if m.role == "tool" {
-                if let Some(c) = &m.content {
-                    if c.len() > self.opts.observation_clip {
-                        let head = &c[..self.opts.observation_clip];
-                        m.content = Some(format!("{}… [truncated]", head));
-                    }
-                }
+        for message in session.messages.iter_mut() {
+            if message.role == "tool"
+                && let Some(content) = &message.content
+                && content.chars().count() > self.opts.observation_clip
+            {
+                message.content = Some(clip(content, self.opts.observation_clip));
             }
         }
-        // You can also drop very old messages if they exceed some count/size.
-        let _ = session.save_session();
+        if self.opts.save_sessions {
+            let _ = session.save_session();
+        }
     }
 
-    pub async fn run_turn(&self, session: &mut Session) -> anyhow::Result<Option<String>> {
+    async fn wait_cancel<T>(&self, future: impl std::future::Future<Output = T>) -> Result<T> {
+        match &self.cancel {
+            Some(cancel) => tokio::select! {
+                value = future => Ok(value),
+                _ = cancel.cancelled() => Err(anyhow!("interrupted")),
+            },
+            None => Ok(future.await),
+        }
+    }
+
+    pub async fn run_turn(&self, session: &mut Session) -> Result<Option<String>> {
+        crate::session::repair_tool_calls(session);
         self.compact_history(session);
 
-        // Single LLM step
-        let llm_step = timeout(
-            self.opts.step_timeout,
-            self.llm.chat_once(&session.messages, self.tools.schemas()),
-        )
-        .await??;
+        if self.is_cancelled() {
+            return Err(anyhow!("interrupted"));
+        }
 
-        // Record assistant step
-        session.add_message(llm_step.clone());
+        let mut schemas = self
+            .tools
+            .allowed_schemas(self.opts.plan_mode, &self.opts.disabled_tools);
+        if !self.opts.plan_mode
+            && let Some(mcp) = &self.mcp
+            && let Ok(mcp) = mcp.lock()
+            && let Some(list) = schemas.as_array_mut()
+        {
+            for schema in mcp.schemas() {
+                let name = schema
+                    .pointer("/function/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !self.opts.disabled_tools.iter().any(|tool| tool == name) {
+                    list.push(schema);
+                }
+            }
+        }
+        let streamed = Arc::new(AtomicBool::new(false));
+        let streamed_for_cb = streamed.clone();
+        let emit_stream = self.opts.stream;
+        let sink = self.sink.clone();
+        let on_delta: DeltaHandler = Arc::new(move |delta: &str| {
+            if emit_stream {
+                streamed_for_cb.store(true, Ordering::Relaxed);
+                (sink)(AgentEvent::TextDelta(delta.to_string()));
+            }
+        });
 
-        if let Some(tcs) = &llm_step.tool_calls {
-            for tc in tcs {
-                let args: serde_json::Value = match serde_json::from_str(&tc.function.arguments) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let error_msg = format!(
-                            "Failed to parse tool arguments for '{}': {}. Raw arguments: {}",
-                            tc.function.name, e, tc.function.arguments
-                        );
-                        // eprintln!("\u{001b}[91mWarning:\u{001b}[0m {}", error_msg);
-                        return Err(anyhow::anyhow!(
-                            "Tool argument parsing failed: {}",
-                            error_msg
-                        ));
-                    }
-                };
-
-                println!("\n\u{001b}[35m▌🔧 {}\u{001b}[0m", tc.function.name);
-
-                // Special handling for edit_file
-                if tc.function.name == "edit_file" {
-                    if let (Some(old_str), Some(new_str)) = (
-                        args.get("old_str").and_then(|v| v.as_str()),
-                        args.get("new_str").and_then(|v| v.as_str()),
-                    ) {
-                        display_diff_side_by_side(old_str, new_str);
-
-                        if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                            println!("\u{001b}[90m   Path: {}\u{001b}[0m", path);
-                        }
-                    }
-                } else if tc.function.name == "read_file" {
-                    let path = args
-                        .get("path")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("(missing path)");
-                    let start = args
-                        .get("start_line")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n.to_string());
-                    let end = args
-                        .get("end_line")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n.to_string());
-
-                    let range = match (start.as_deref(), end.as_deref()) {
-                        (Some(s), Some(e)) => format!(" (lines {}-{})", s, e),
-                        (Some(s), None) => format!(" (from line {})", s),
-                        (None, Some(e)) => format!(" (through line {})", e),
-                        (None, None) => String::new(),
-                    };
-
-                    println!("\u{001b}[90mRead File: {}{}\u{001b}[0m", path, range);
+        let mut context_retried = false;
+        let step: Message = loop {
+            let call: Pin<Box<dyn Future<Output = Result<Message>> + Send + '_>> =
+                if self.opts.stream {
+                    Box::pin(self.llm.chat_once_stream(
+                        &session.messages,
+                        &schemas,
+                        on_delta.clone(),
+                    ))
                 } else {
-                    // For other tools, show pretty JSON
-                    let pretty_args = serde_json::to_string_pretty(&args)
-                        .unwrap_or_else(|_| tc.function.arguments.clone());
-                    println!("\u{001b}[90m{}\u{001b}[0m", pretty_args);
+                    Box::pin(self.llm.chat_once_buffered(&session.messages, &schemas))
+                };
+            let call = timeout(self.opts.step_timeout, call);
+            let result = match &self.cancel {
+                Some(cancel) => tokio::select! {
+                    result = call => result
+                        .map_err(|_| anyhow!(
+                            "LLM step timed out after {}s",
+                            self.opts.step_timeout.as_secs()
+                        ))?,
+                    _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
+                },
+                None => call.await.map_err(|_| {
+                    anyhow!(
+                        "LLM step timed out after {}s",
+                        self.opts.step_timeout.as_secs()
+                    )
+                })?,
+            };
+            match result {
+                Ok(message) => break message,
+                Err(err) if !context_retried && is_context_overflow(&err) => {
+                    context_retried = true;
+                    self.emit(AgentEvent::Info(
+                        "provider reported a context overflow; compacting and retrying".to_string(),
+                    ));
+                    self.compact(
+                        session,
+                        Some("The provider reported a context overflow. Preserve every detail needed to continue."),
+                    )
+                    .await?;
                 }
-
-                let _ = session.save_session();
+                Err(err) => return Err(err),
             }
+        };
+
+        session.add_message(step.clone());
+        self.sync_usage(session);
+        let had_tool_calls = step
+            .tool_calls
+            .as_ref()
+            .map(|c| !c.is_empty())
+            .unwrap_or(false);
+        self.emit(AgentEvent::Assistant {
+            content: step.content.clone(),
+            streamed: streamed.load(Ordering::Relaxed),
+            tool_calls: step.tool_calls.as_ref().map(|c| c.len()).unwrap_or(0),
+        });
+
+        if !had_tool_calls {
+            let text = step.content.unwrap_or_default();
+            self.save(session);
+            return Ok(Some(text));
         }
 
-        // If no tool calls: either final content or a no-op; return final if any
-        if llm_step.tool_calls.is_none() {
-            if let Some(text) = llm_step.content.clone() {
-                let trimmed = text.trim().to_string();
-                if !trimmed.is_empty() {
-                    return Ok(Some(trimmed));
+        let read_files = self.read_files(session);
+        let calls = step.tool_calls.clone().unwrap_or_default();
+        let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
+        let mut approved: Vec<(usize, String, Value)> = Vec::new();
+
+        for (index, call) in calls.iter().enumerate() {
+            let args: Value = match serde_json::from_str(&call.function.arguments) {
+                Ok(value) => value,
+                Err(err) => {
+                    outcomes[index] = Some(ToolOutcome::error(format!(
+                        "failed to parse arguments for '{}': {}",
+                        call.function.name, err
+                    )));
+                    continue;
                 }
+            };
+
+            let name = call.function.name.clone();
+            let mut decision = if self.opts.plan_mode && !crate::permissions::is_read_only(&name) {
+                Decision::Deny
+            } else {
+                self.opts.permissions.decide(&name, &args)
+            };
+            if decision == Decision::Ask && self.auto_approve.load(Ordering::Relaxed) {
+                decision = Decision::Allow;
             }
-            return Ok(None);
-        }
 
-        // Tool calls present: execute them (in parallel if independent)
-        let tool_calls = llm_step.tool_calls.clone().unwrap();
-
-        // Collect files that have been requested to be read in the session so far.
-        // This lets us block writes to files that haven't been read yet.
-        let mut read_files_history: HashSet<String> = HashSet::new();
-        for m in &session.messages {
-            if let Some(calls) = &m.tool_calls {
-                for call in calls {
-                    if call.function.name == "read_file" {
-                        if let Ok(v) = serde_json::from_str::<Value>(&call.function.arguments) {
-                            if let Some(p) = v.get("path").and_then(|x| x.as_str()) {
-                                read_files_history.insert(p.to_string());
+            match decision {
+                Decision::Allow => approved.push((index, name, args)),
+                Decision::Deny => {
+                    let message = if self.opts.plan_mode && !crate::permissions::is_read_only(&name)
+                    {
+                        format!(
+                            "Tool '{}' is unavailable in plan mode (read-only). Switch to build mode with /plan off.",
+                            name
+                        )
+                    } else {
+                        format!("Tool '{}' denied by permissions.", name)
+                    };
+                    outcomes[index] = Some(ToolOutcome::error(message.clone()));
+                    self.emit(AgentEvent::Info(message));
+                }
+                Decision::Ask => {
+                    if !self.opts.permissions.interactive {
+                        outcomes[index] = Some(ToolOutcome::error(format!(
+                            "Tool '{}' requires approval, but this session is non-interactive. Use --yolo or --permission-mode allow.",
+                            name
+                        )));
+                        self.emit(AgentEvent::Info(format!(
+                            "{} not run (approval required)",
+                            name
+                        )));
+                    } else {
+                        let summary = crate::ui::args_summary(&name, &args);
+                        let prompt_name = name.clone();
+                        match tools::approval::prompt(&prompt_name, &summary).await {
+                            Ok(tools::approval::Approval::Once) => {
+                                approved.push((index, name, args))
+                            }
+                            Ok(tools::approval::Approval::Always) => {
+                                self.auto_approve.store(true, Ordering::Relaxed);
+                                approved.push((index, name, args))
+                            }
+                            _ => {
+                                outcomes[index] = Some(ToolOutcome::error(format!(
+                                    "User denied execution of '{}'.",
+                                    name
+                                )));
+                                self.emit(AgentEvent::Info(format!("{} denied by user", name)));
                             }
                         }
                     }
                 }
             }
         }
-        let mut tasks = vec![];
 
-        for tool_call in tool_calls {
-            let name = tool_call.function.name.clone();
-            let id = tool_call.id.clone();
-            let args_raw = tool_call.function.arguments.clone();
-            let yolo = self.opts.yolo;
-            let read_files_history = read_files_history.clone();
-
-            tasks.push(tokio::spawn(async move {
-                // Approval (synchronous user prompt) unless YOLO
-                if !yolo && crate::tools::requires_approval(&name) {
-                    let approval_prompt = crate::tools::format_tool_approval();
-                    print!("{}", approval_prompt);
-                    let _ = io::stdout().flush();
-
-                    match crate::tools::get_user_approval("Proceed") {
-                        Ok(true) => {
-                            println!("\u{001b}[92m✓ Approved\u{001b}[0m");
-                        }
-                        Ok(false) => {
-                            println!("\u{001b}[91m✗ Denied by user\u{001b}[0m");
-                            return Ok::<(String, String), anyhow::Error>((
-                                id,
-                                "User denied execution".to_string(),
-                            ));
-                        }
-                        Err(e) => {
-                            eprintln!("Approval error: {}", e);
-                            return Ok::<(String, String), anyhow::Error>((
-                                id,
-                                format!("Error: {}", e),
-                            ));
+        for (_, name, args) in &approved {
+            self.emit(AgentEvent::ToolStart {
+                name: name.clone(),
+                args: args.clone(),
+            });
+            if crate::permissions::is_mutating(name)
+                && let Some(store) = &self.snapshots
+                && let Ok(mut store) = store.lock()
+            {
+                if name == "apply_patch" {
+                    if let Some(patch) = args.get("patch").and_then(|v| v.as_str()) {
+                        for path in tools::affected_paths(patch) {
+                            store.begin(&path);
                         }
                     }
-                }
-
-                // Parse args safely
-                let args: Value = match serde_json::from_str(&args_raw) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let error_msg = format!(
-                            "JSON parsing error for tool '{}': {}. Arguments received: {}",
-                            name, e, args_raw
-                        );
-                        eprintln!("\u{001b}[91mError:\u{001b}[0m {}", error_msg);
-                        return Ok::<(String, String), anyhow::Error>((
-                            id,
-                            format!("Failed to parse tool arguments: {}", e),
-                        ));
-                    }
-                };
-
-                // Dispatch
-                let obs = match name.as_str() {
-                    "list_dir" => {
-                        let path = args["path"].as_str().unwrap_or(".");
-                        let list = crate::tools::list_dir(path);
-                        if list.is_empty() {
-                            "Directory is empty".to_string()
-                        } else {
-                            list.join("\n")
-                        }
-                    }
-                    "read_file" => {
-                        let path = args["path"].as_str().unwrap_or("");
-                        let start = args
-                            .get("start_line")
-                            .and_then(|v| v.as_u64())
-                            .map(|n| n as usize);
-                        let end = args
-                            .get("end_line")
-                            .and_then(|v| v.as_u64())
-                            .map(|n| n as usize);
-                        crate::tools::read_file(path, start, end)
-                            .unwrap_or_else(|e| format!("Error: {}", e))
-                    }
-                    "write_file" => {
-                        let path = args["path"].as_str().unwrap_or("");
-                        if !path.is_empty() && !read_files_history.contains(path) {
-                            // Enforce read-before-write policy and return feedback to the agent
-                            format!(
-                                "Policy: read the file before writing. Please call read_file on '{}' first.",
-                                path
-                            )
-                        } else {
-                            let content = args["content"].as_str().unwrap_or("");
-                            crate::tools::write_file(path, content)
-                                .unwrap_or_else(|e| format!("Error: {}", e))
-                        }
-                    }
-                    "run_shell" => {
-                        let cmd = args["command"].as_str().unwrap_or("");
-                        crate::tools::run_shell(cmd).unwrap_or_else(|e| format!("Error: {}", e))
-                    }
-                    "search_in_files" => {
-                        let path = args["path"].as_str().unwrap_or(".");
-                        let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool());
-                        let pattern = args["pattern"].as_str().unwrap_or("");
-                        crate::tools::search_in_files(pattern, path, case_sensitive)
-                            .unwrap_or_else(|e| format!("Error: {}", e))
-                    }
-                    "edit_file" => {
-                        let path = args["path"].as_str().unwrap_or("");
-                        let old_str = args["old_str"].as_str().unwrap_or("");
-                        let new_str = args["new_str"].as_str().unwrap_or("");
-                        crate::tools::edit_file(path, old_str, new_str)
-                            .unwrap_or_else(|e| format!("Error: {}", e))
-                    }
-                    "insert_in_file" => {
-                        let path = args["path"].as_str().unwrap_or(".");
-                        let content = args["content"].as_str().unwrap_or("");
-                        let anchor = args["anchor"].as_str().unwrap_or("");
-                        let position = args["position"].as_str().unwrap_or("");
-
-                        crate::tools::insert_in_file(path, anchor, content, position)
-                            .unwrap_or_else(|e| format!("Error: {}", e))
-                    }
-                    "ask_orackle" => {
-                        let query = args["query"].as_str().unwrap_or("");
-                        crate::tools::ask_orackle(query)
-                            .await
-                            .unwrap_or_else(|e| format!("Error: {}", e))
-                    }
-                    _ => "Error: unknown tool".to_string(),
-                };
-
-                Ok::<(String, String), anyhow::Error>((id, obs))
-            }));
-        }
-
-        // Gather results and append as tool messages (Observations)
-        for t in tasks {
-            match t.await {
-                Ok(Ok((tool_call_id, observation))) => {
-                    // Clip observation to keep context small
-                    let clipped = clip(&observation, self.opts.observation_clip);
-                    session.add_message(Message {
-                        role: "tool".to_string(),
-                        content: Some(clipped),
-                        tool_calls: None,
-                        tool_call_id: Some(tool_call_id),
-                    });
-                }
-                Ok(Err(e)) => {
-                    session.add_message(Message {
-                        role: "tool".to_string(),
-                        content: Some(format!("Error: {}", e)),
-                        tool_calls: None,
-                        tool_call_id: None,
-                    });
-                }
-                Err(join_err) => {
-                    session.add_message(Message {
-                        role: "tool".to_string(),
-                        content: Some(format!("Join error: {}", join_err)),
-                        tool_calls: None,
-                        tool_call_id: None,
-                    });
+                } else if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                    store.begin(path);
                 }
             }
         }
 
-        // After appending Observations, we do not return a final answer yet.
-        // The caller will call run_turn again, which lets the LLM continue.
+        if !approved.is_empty() {
+            let context = self.tool_context(session, read_files);
+            let (parallel, sequential): (Vec<_>, Vec<_>) = approved
+                .into_iter()
+                .partition(|(_, name, _)| parallel_safe(name));
+
+            if !parallel.is_empty() {
+                let futures = parallel.into_iter().map(|(index, name, args)| {
+                    let context = &context;
+                    async move {
+                        let started = std::time::Instant::now();
+                        let mut outcome = tools::execute(&name, &args, context).await;
+                        outcome.duration_ms = started.elapsed().as_millis();
+                        (index, name, outcome)
+                    }
+                });
+                let results = match self.wait_cancel(join_all(futures)).await {
+                    Ok(results) => results,
+                    Err(err) => {
+                        self.commit_snapshots();
+                        return Err(err);
+                    }
+                };
+                for (index, name, outcome) in results {
+                    self.emit(AgentEvent::ToolEnd {
+                        name,
+                        output: clip(&outcome.output, self.opts.observation_clip),
+                        is_error: outcome.is_error,
+                        duration_ms: outcome.duration_ms,
+                    });
+                    outcomes[index] = Some(outcome);
+                }
+            }
+
+            // Mutating/stateful tools run one at a time so parallel edits to
+            // the same file cannot clobber each other.
+            for (index, name, args) in sequential {
+                let started = std::time::Instant::now();
+                let mut outcome = match self
+                    .wait_cancel(tools::execute(&name, &args, &context))
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.commit_snapshots();
+                        return Err(err);
+                    }
+                };
+                outcome.duration_ms = started.elapsed().as_millis();
+                self.emit(AgentEvent::ToolEnd {
+                    name,
+                    output: clip(&outcome.output, self.opts.observation_clip),
+                    is_error: outcome.is_error,
+                    duration_ms: outcome.duration_ms,
+                });
+                outcomes[index] = Some(outcome);
+            }
+        }
+
+        for (index, call) in calls.iter().enumerate() {
+            let mut outcome = outcomes[index]
+                .take()
+                .unwrap_or_else(|| ToolOutcome::error("tool did not run"));
+            if let Some(todos) = outcome.todos.take() {
+                session.todos = todos;
+            }
+            let mut text = clip(&outcome.output, self.opts.observation_clip);
+            if outcome.is_error {
+                text = format!("Error: {}", text);
+            }
+            if text.trim().is_empty() {
+                text = "(no output)".to_string();
+            }
+            session.add_message(Message::tool_result(call.id.clone(), text));
+        }
+
+        self.commit_snapshots();
+        self.sync_usage(session);
+        self.emit(AgentEvent::Usage(session.usage.clone()));
+        self.save(session);
         Ok(None)
     }
 
@@ -363,27 +543,383 @@ impl Agent {
         &self,
         initial_user_input: String,
         session: &mut Session,
-    ) -> anyhow::Result<()> {
-        // Seed with user input
-        session.add_message(Message {
-            role: "user".into(),
-            content: Some(initial_user_input),
-            tool_calls: None,
-            tool_call_id: None,
-        });
+    ) -> Result<String> {
+        crate::session::repair_tool_calls(session);
+        session.add_message(Message::user(initial_user_input));
 
+        let mut last_text = String::new();
         for step in 0..self.opts.max_steps {
-            let final_text = self.run_turn(session).await?;
-            if let Some(_output) = final_text {
-                return Ok(());
+            if self.is_cancelled() {
+                return Err(anyhow!("interrupted"));
             }
-            // If run_turn returned None, it means tools were called and
-            // Observations appended. Continue the loop to let LLM react.
+            if let Some(text) = self.run_turn(session).await? {
+                if !text.trim().is_empty() {
+                    last_text = text;
+                }
+                self.maybe_auto_compact(session).await;
+                self.emit(AgentEvent::Usage(session.usage.clone()));
+                return Ok(last_text);
+            }
+            self.maybe_auto_compact(session).await;
             if step + 1 == self.opts.max_steps {
-                // If we reach max steps without final text, summarize last turn
-                println!("(Reached step limit without final answer.)");
+                self.emit(AgentEvent::Info(
+                    "step limit reached; requesting a final answer".to_string(),
+                ));
             }
         }
-        Ok(())
+
+        // Ask for a final answer without tools.
+        let future = self.llm.chat_once_no_stream(&session.messages);
+        let future = timeout(self.opts.step_timeout, future);
+        let final_result = match &self.cancel {
+            Some(cancel) => tokio::select! {
+                result = future => result
+                    .map_err(|_| anyhow!("final answer request timed out"))?,
+                _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
+            },
+            None => future
+                .await
+                .map_err(|_| anyhow!("final answer request timed out"))?,
+        };
+        let final_message =
+            final_result.map_err(|e| anyhow!("final answer request failed: {}", e))?;
+        let text = final_message.content.clone().unwrap_or_default();
+        let output = if text.trim().is_empty() {
+            "Reached the step limit without a final answer.".to_string()
+        } else {
+            text
+        };
+        self.emit(AgentEvent::Assistant {
+            content: Some(output.clone()),
+            streamed: false,
+            tool_calls: 0,
+        });
+        session.add_message(final_message);
+        self.sync_usage(session);
+        self.save(session);
+        Ok(output)
+    }
+
+    async fn maybe_auto_compact(&self, session: &mut Session) {
+        if !self.opts.auto_compact {
+            return;
+        }
+        if session.messages.len() < 4 {
+            return;
+        }
+        if session.message_chars() <= self.opts.compact_threshold_chars {
+            return;
+        }
+        match self.compact(session, None).await {
+            Ok(stats) => self.emit(AgentEvent::Compacted {
+                before_chars: stats.before_chars,
+                after_chars: stats.after_chars,
+                messages_removed: stats.messages_removed,
+            }),
+            Err(err) => self.emit(AgentEvent::Info(format!("auto-compaction failed: {}", err))),
+        }
+    }
+
+    /// Summarise older messages into a single system message.
+    pub async fn compact(
+        &self,
+        session: &mut Session,
+        instructions: Option<&str>,
+    ) -> Result<CompactionStats> {
+        let before_messages = session.messages.len();
+        let before_chars = session.message_chars();
+        let system_count = session
+            .messages
+            .iter()
+            .take_while(|m| m.role == "system")
+            .count();
+        let keep = self.opts.compact_keep_messages.max(2);
+        if session.messages.len() <= system_count + keep + 1 {
+            return Ok(CompactionStats {
+                before_messages,
+                after_messages: before_messages,
+                before_chars,
+                after_chars: before_chars,
+                messages_removed: 0,
+                summarized: false,
+            });
+        }
+
+        let mut cut = session.messages.len() - keep;
+        while cut > system_count && session.messages[cut].role == "tool" {
+            cut -= 1;
+        }
+        if cut <= system_count {
+            return Ok(CompactionStats {
+                before_messages,
+                after_messages: before_messages,
+                before_chars,
+                after_chars: before_chars,
+                messages_removed: 0,
+                summarized: false,
+            });
+        }
+
+        let mut transcript = String::new();
+        for message in &session.messages[system_count..cut] {
+            let content = message.content.as_deref().unwrap_or("");
+            if content.trim().is_empty() && message.tool_calls.is_none() {
+                continue;
+            }
+            transcript.push_str(&format!("[{}] {}\n", message.role, clip(content, 2000)));
+            if let Some(calls) = &message.tool_calls {
+                for call in calls {
+                    transcript.push_str(&format!(
+                        "  tool_call {} {}\n",
+                        call.function.name,
+                        clip(&call.function.arguments, 400)
+                    ));
+                }
+            }
+        }
+        let summary = self
+            .summarize(&transcript, instructions)
+            .await
+            .unwrap_or_else(|err| {
+                format!(
+                    "(automatic summary unavailable: {}). Earlier conversation had {} messages. First request: {}. Latest request: {}.",
+                    err,
+                    cut - system_count,
+                    first_user_request(session).unwrap_or_else(|| "unknown".into()),
+                    last_user_request(session).unwrap_or_else(|| "unknown".into())
+                )
+            });
+
+        let mut new_messages: Vec<Message> = session.messages[..system_count].to_vec();
+        new_messages.push(Message::system(format!(
+            "[Conversation summary]\n{}\n\nUse this summary as context for the earlier part of the conversation.",
+            summary.trim()
+        )));
+        new_messages.extend_from_slice(&session.messages[cut..]);
+        session.summary = Some(summary);
+        session.replace_messages(new_messages);
+        self.sync_usage(session);
+        self.save(session);
+
+        let after_messages = session.messages.len();
+        let after_chars = session.message_chars();
+        Ok(CompactionStats {
+            before_messages,
+            after_messages,
+            before_chars,
+            after_chars,
+            messages_removed: before_messages.saturating_sub(after_messages),
+            summarized: true,
+        })
+    }
+
+    async fn summarize(&self, transcript: &str, instructions: Option<&str>) -> Result<String> {
+        let system = Message::system(
+            "You compact coding-agent conversations. Write a dense, factual summary that lets \
+             the agent continue without the original messages. Preserve: the user's goal and \
+             constraints, decisions, files read or modified, commands and their important output, \
+             errors and fixes, current progress, and concrete next steps. Use short sections and \
+             bullet points. Do not invent information.",
+        );
+        let mut user = format!(
+            "Summarise this conversation segment for continuation.\n\n{}",
+            transcript
+        );
+        if let Some(extra) = instructions
+            && !extra.trim().is_empty()
+        {
+            user.push_str(&format!("\n\nAdditional instructions: {}", extra.trim()));
+        }
+        let messages = vec![system, Message::user(user)];
+        let future = self.llm.chat_once_no_stream(&messages);
+        let future = timeout(self.opts.step_timeout * 2, future);
+        let response: Message = match &self.cancel {
+            Some(cancel) => tokio::select! {
+                result = future => result.map_err(|_| anyhow!("summarizer timed out"))??,
+                _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
+            },
+            None => future
+                .await
+                .map_err(|_| anyhow!("summarizer timed out"))??,
+        };
+        let summary = response.content.unwrap_or_default();
+        if summary.trim().is_empty() {
+            anyhow::bail!("summarizer returned an empty response");
+        }
+        Ok(summary)
+    }
+
+    fn tool_context(&self, session: &Session, read_files: HashSet<String>) -> ToolContext {
+        ToolContext {
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            model: self.llm.model(),
+            plan_mode: self.opts.plan_mode,
+            depth: self.opts.depth,
+            interactive: self.opts.permissions.interactive,
+            save_sessions: self.opts.save_sessions,
+            observation_clip: self.opts.observation_clip,
+            denied_commands: self.opts.denied_commands.clone(),
+            disabled_tools: self.opts.disabled_tools.clone(),
+            read_files,
+            todos: session.todos.clone(),
+            permissions: self.opts.permissions.clone(),
+            snapshots: self.snapshots.clone(),
+            project_root: crate::config::project_root(),
+            llm: Some(self.llm.clone()),
+            mcp: self.mcp.clone(),
+            max_steps: self.opts.max_steps,
+            step_timeout: self.opts.step_timeout,
+            compact_threshold_chars: self.opts.compact_threshold_chars,
+            session_id: session.id.clone(),
+        }
+    }
+
+    fn read_files(&self, session: &Session) -> HashSet<String> {
+        let mut successful: HashSet<String> = HashSet::new();
+        let mut pending: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for message in &session.messages {
+            if message.role == "assistant"
+                && let Some(calls) = &message.tool_calls
+            {
+                for call in calls {
+                    if call.function.name == "read_file"
+                        && let Ok(value) = serde_json::from_str::<Value>(&call.function.arguments)
+                        && let Some(path) = value.get("path").and_then(|v| v.as_str())
+                    {
+                        pending.insert(call.id.clone(), path.to_string());
+                    }
+                }
+            } else if message.role == "tool"
+                && let Some(id) = &message.tool_call_id
+                && let Some(path) = pending.remove(id)
+                && !message
+                    .content
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with("Error:")
+            {
+                successful.insert(normalize_path(&path));
+            }
+        }
+        successful
+    }
+
+    fn sync_usage(&self, session: &mut Session) {
+        let current = self.llm.usage();
+        if let Ok(mut last) = self.usage_state.lock() {
+            let delta = Usage {
+                prompt_tokens: current.prompt_tokens.saturating_sub(last.prompt_tokens),
+                completion_tokens: current
+                    .completion_tokens
+                    .saturating_sub(last.completion_tokens),
+                total_tokens: current.total_tokens.saturating_sub(last.total_tokens),
+                requests: current.requests.saturating_sub(last.requests),
+            };
+            session.usage.add(&delta);
+            *last = current;
+        }
+    }
+
+    fn commit_snapshots(&self) {
+        if let Some(store) = &self.snapshots
+            && let Ok(mut store) = store.lock()
+        {
+            store.commit();
+        }
+    }
+
+    fn save(&self, session: &mut Session) {
+        if self.opts.save_sessions {
+            let _ = session.save_session();
+        }
+    }
+}
+
+fn parallel_safe(tool: &str) -> bool {
+    matches!(
+        tool,
+        "read_file"
+            | "list_dir"
+            | "glob"
+            | "grep"
+            | "search_in_files"
+            | "webfetch"
+            | "websearch"
+            | "skill"
+            | "todoread"
+            | "ask_orackle"
+    )
+}
+
+fn is_context_overflow(err: &anyhow::Error) -> bool {
+    let text = format!("{:#}", err).to_lowercase();
+    (text.contains("context")
+        && (text.contains("length")
+            || text.contains("too long")
+            || text.contains("maximum")
+            || text.contains("overflow")))
+        || text.contains("too many tokens")
+        || text.contains("context_length_exceeded")
+        || text.contains("prompt is too long")
+        || (text.contains("input token count") && text.contains("exceed"))
+        || text.contains("request too large")
+}
+
+fn first_user_request(session: &Session) -> Option<String> {
+    session
+        .messages
+        .iter()
+        .find(|m| m.role == "user")
+        .and_then(|m| m.content.clone())
+        .map(|c| clip(&c, 200))
+}
+
+fn last_user_request(session: &Session) -> Option<String> {
+    session
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .and_then(|m| m.content.clone())
+        .map(|c| clip(&c, 200))
+}
+
+/// Normalise a path for read-before-write checks.
+pub fn normalize_path(path: &str) -> String {
+    let path = Path::new(path);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut clean = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    clean.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_context_overflow_errors() {
+        assert!(is_context_overflow(&anyhow!(
+            "provider returned HTTP 400: context_length_exceeded"
+        )));
+        assert!(is_context_overflow(&anyhow!(
+            "This model's maximum context length is 8192 tokens"
+        )));
+        assert!(!is_context_overflow(&anyhow!("provider returned HTTP 401")));
     }
 }
