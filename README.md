@@ -126,7 +126,8 @@ headless mode.
 | `skill` | Load a project skill's `SKILL.md` |
 | `ask_user` | Ask for interactive input |
 | `ask_orackle` | Read-only expert second opinion |
-| `mcp__<server>__<tool>` | Any tool exposed by an MCP stdio server |
+| `mcp__<server>__<tool>` | Any tool exposed by an MCP stdio server (default mode) |
+| `search_tools` / `execute_nu` | In-process `nucage` Nushell Code Mode meta-tools (`--codemode`) |
 
 Read-before-write is enforced for existing files. Shell commands block
 `sudo`, `dd`, `mkfs`, shutdown commands, and recursive deletion of `/` or `~`,
@@ -176,13 +177,14 @@ Layers (later wins):
     "deny": ["write_file(.env)", "bash(rm -rf *)"]
   },
   "tools": { "disabled": ["websearch"] },
+  "mcp": { "codemode": true },
   "ui": { "color": true, "show_banner": true }
 }
 ```
 
 Environment variables: `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`,
 `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `TERMX_API`,
-`TERMX_API_KEY`, `TERMX_MODEL`, `TERMX_HOME`, `NO_COLOR`.
+`TERMX_API_KEY`, `TERMX_MODEL`, `TERMX_HOME`, `TERMX_CODEMODE`, `NO_COLOR`.
 
 ### Project trust
 
@@ -252,16 +254,51 @@ is enabled (`--trust` / `TERMX_TRUST_PROJECT=1`), `.mcp.json` and
       "command": "python3",
       "args": ["mcp_server.py"],
       "env": { "DEBUG": "0" }
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer YOUR_TOKEN" }
     }
   }
 }
 ```
 
-Only stdio servers are supported. Tools are named
-`mcp__<server>__<tool>` and are listed with `/mcp`. `alwaysAllow` adds permission
-allow rules; otherwise interactive sessions ask before running a tool. Set
-`TERMX_NO_MCP=1` to disable MCP startup. Project MCP config requires
-`--trust` because it spawns commands.
+Default mode supports stdio servers and registers tools as
+`mcp__<server>__<tool>`. `alwaysAllow` adds permission allow rules; otherwise
+interactive sessions ask before running a tool. Set `TERMX_NO_MCP=1` to disable
+MCP startup. Project MCP config requires `--trust` because it spawns commands.
+
+### MCP Code Mode (`--codemode`, powered by `nucage`)
+
+Pass `--codemode` (or set `TERMX_CODEMODE=1` or `"mcp": { "codemode": true }` in
+config; precedence is CLI > env > config > `false`) to run all configured MCP
+servers inside an embedded in-process [`nucage`](https://github.com/Ayan-sh03/nucage)
+Nushell sandbox instead of sending every upstream tool schema to the LLM.
+
+```sh
+termx --trust --yolo --codemode -p "summarize P1 incidents per team"
+termx --trust --codemode --plan -p "list available CI tools"   # search_tools only
+```
+
+- **Two tools instead of 60+**: exposes only `search_tools` (read-only, allowed
+  in `--plan` mode) and `execute_nu` (sandboxed Nushell pipeline returning
+  compact JSON <= 32 KiB, 10s hard `Signals` timeout, zero OS/file/net access).
+- **Streamable HTTP upstreams**: `--codemode` supports both `stdio` and
+  `"type": "http"` servers with custom headers.
+- **Live telemetry**: `/mcp` shows `codemode: on (nucage in-process)`, upstream
+  tool count, and sandbox stats (`execs`, `cache_hits`, `errors`, `timeouts`).
+
+Verified 60-tool enterprise MCP harness (`python3 scripts/benchmark_codemode.py`):
+
+| Metric | Direct MCP (60 tools) | `--codemode` (`nucage`) | Savings |
+| --- | ---: | ---: | --- |
+| Tools sent to LLM | 79 (19 built-in + 60 MCP) | **21** (19 built-in + 2) | **-73.4%** |
+| MCP schema size (`cl100k`) | 26,265 B (6,152 tok) | **1,822 B (459 tok)** | **-92.5% tok** |
+| Turn-0 full HTTP request | 35,864 B (8,229 tok) | **11,420 B (2,538 tok)** | **-69.2% tok** |
+| 3-service join tool output | 33,653 B (9,520 tok) | **404 B (108 tok)** | **-98.9% tok** |
+| Post-tool LLM request | 18,194 tok | **3,952 tok** | **-78.3% context** |
+| In-process execution | — | `search_tools` **0 ms**, `execute_nu` **1–6 ms** | zero extra subprocess |
 
 ## Permissions
 
@@ -291,7 +328,7 @@ src/snapshot.rs    file snapshots for undo/redo
 src/permissions.rs permission modes and rules
 src/tools/         one module per tool
 src/skills.rs      SKILL.md discovery
-src/mcp.rs         MCP stdio client and dynamic tool registration
+src/mcp.rs         MCP stdio/HTTP client, dynamic tool registration, and in-process nucage Code Mode
 src/custom_agents.rs  custom subagent definitions
 src/config.rs      layered config, AGENTS.md, system prompt
 ```
@@ -303,6 +340,7 @@ cargo fmt --check
 cargo clippy -- -D warnings
 cargo test
 ./scripts/benchmark.sh
+python3 scripts/benchmark_codemode.py
 ```
 
 The benchmark starts local mock OpenAI and MCP servers and exercises: headless
