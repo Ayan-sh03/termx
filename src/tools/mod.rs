@@ -290,6 +290,8 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             from_result(ask_orackle(query, Some(&ctx.model), ctx.llm.clone()).await)
         }
+        "search_tools" => execute_codemode_search(args, ctx),
+        "execute_nu" => execute_codemode_nu(args, ctx).await,
         other => ToolOutcome::error(format!("unknown tool '{}'", other)),
     }
 }
@@ -314,6 +316,52 @@ async fn execute_mcp(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
         Ok(Ok(output)) => ToolOutcome::ok(output),
         Ok(Err(err)) => ToolOutcome::error(err),
         Err(err) => ToolOutcome::error(format!("MCP task failed: {}", err)),
+    }
+}
+
+fn codemode_sandbox(ctx: &ToolContext) -> Result<Arc<nucage::Sandbox>, String> {
+    let Some(mcp) = &ctx.mcp else {
+        return Err("MCP Code Mode is not active".to_string());
+    };
+    let manager = mcp
+        .lock()
+        .map_err(|_| "MCP manager lock poisoned".to_string())?;
+    if !manager.is_codemode() {
+        return Err("MCP Code Mode is not enabled (pass --codemode)".to_string());
+    }
+    manager
+        .sandbox()
+        .ok_or_else(|| "MCP Code Mode has no connected upstream tools".to_string())
+}
+
+fn execute_codemode_search(args: &Value, ctx: &ToolContext) -> ToolOutcome {
+    let sandbox = match codemode_sandbox(ctx) {
+        Ok(sandbox) => sandbox,
+        Err(err) => return ToolOutcome::error(err),
+    };
+    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+    let detail = args
+        .get("detail")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let result = nucage::search_catalog(sandbox.catalog(), query, detail);
+    ToolOutcome::ok(serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string()))
+}
+
+async fn execute_codemode_nu(args: &Value, ctx: &ToolContext) -> ToolOutcome {
+    let sandbox = match codemode_sandbox(ctx) {
+        Ok(sandbox) => sandbox,
+        Err(err) => return ToolOutcome::error(err),
+    };
+    let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
+        return ToolOutcome::error("execute_nu requires a 'code' string");
+    };
+    let code = code.to_string();
+    let result = tokio::task::spawn_blocking(move || sandbox.execute(&code)).await;
+    match result {
+        Ok(Ok(out)) => ToolOutcome::ok(out.json),
+        Ok(Err(err)) => ToolOutcome::error(err.to_string()),
+        Err(err) => ToolOutcome::error(format!("execute_nu task failed: {}", err)),
     }
 }
 

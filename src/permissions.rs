@@ -17,6 +17,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "websearch",
     "ask_orackle",
     "ask_user",
+    "search_tools",
 ];
 
 /// Tools whose side effects we snapshot for /undo.
@@ -292,7 +293,8 @@ fn subject_for(tool: &str, args: &serde_json::Value) -> String {
         "webfetch" => "url",
         "task" => "subagent_type",
         "skill" => "id",
-        "websearch" => "query",
+        "websearch" | "search_tools" => "query",
+        "execute_nu" => "code",
         "grep" | "search_in_files" => "path",
         _ => "path",
     };

@@ -145,18 +145,33 @@ impl App {
         refresh_system_prompt(&mut session, &system_prompt);
 
         let wants_mcp = matches!(&cli.action, Action::Interactive | Action::Run(_));
+        let codemode = cli
+            .codemode
+            .or_else(|| parse_env_bool("TERMX_CODEMODE"))
+            .or(config.mcp.codemode)
+            .unwrap_or(false);
         let mcp_manager = if wants_mcp {
-            McpManager::start(&loaded.project_root, loaded.project_trusted)
+            McpManager::start_with_options(&loaded.project_root, loaded.project_trusted, codemode)
         } else {
             McpManager::empty()
         };
         if cli.verbose {
-            eprintln!(
-                "termx: mcp servers={} tools={} errors={}",
-                mcp_manager.server_count(),
-                mcp_manager.tool_count(),
-                mcp_manager.errors.len()
-            );
+            if mcp_manager.is_codemode() {
+                eprintln!(
+                    "termx: mcp codemode=on servers={} upstream_tools={} exposed_tools={} errors={}",
+                    mcp_manager.server_count(),
+                    mcp_manager.upstream_tool_count(),
+                    mcp_manager.tool_count(),
+                    mcp_manager.errors.len()
+                );
+            } else {
+                eprintln!(
+                    "termx: mcp servers={} tools={} errors={}",
+                    mcp_manager.server_count(),
+                    mcp_manager.tool_count(),
+                    mcp_manager.errors.len()
+                );
+            }
             for error in &mcp_manager.errors {
                 eprintln!("termx: mcp {}", error);
             }
@@ -869,12 +884,32 @@ impl App {
             "mcp" => match &self.mcp {
                 Some(mcp) => match mcp.lock() {
                     Ok(manager) => {
-                        println!(
-                            "{} {} server(s), {} tool(s)",
-                            ui::dim("MCP:"),
-                            manager.server_count(),
-                            manager.tool_count()
-                        );
+                        if manager.is_codemode() {
+                            println!(
+                                "{} {} server(s), {} upstream tool(s) -> {} meta-tool(s) [codemode: on (nucage in-process)]",
+                                ui::dim("MCP:"),
+                                manager.server_count(),
+                                manager.upstream_tool_count(),
+                                manager.tool_count()
+                            );
+                            if let Some(stats) = manager.sandbox_stats() {
+                                println!(
+                                    "  {} execs={} cache_hits={} errors={} timeouts={}",
+                                    ui::dim("sandbox:"),
+                                    stats.exec_total,
+                                    stats.cache_hits,
+                                    stats.errors,
+                                    stats.timeouts
+                                );
+                            }
+                        } else {
+                            println!(
+                                "{} {} server(s), {} tool(s)",
+                                ui::dim("MCP:"),
+                                manager.server_count(),
+                                manager.tool_count()
+                            );
+                        }
                         for name in manager.descriptions() {
                             println!("  {}", name);
                         }
@@ -1387,6 +1422,15 @@ pub fn stream_json_sink() -> EventSink {
             println!("{}", line);
         }
     })
+}
+
+fn parse_env_bool(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 fn refresh_system_prompt(session: &mut Session, prompt: &str) {

@@ -232,14 +232,44 @@ impl Agent {
             .unwrap_or(false)
     }
 
+    fn effective_clip(&self, tool_name: &str) -> usize {
+        if tool_name == "execute_nu" {
+            self.opts.observation_clip.max(nucage::MAX_OUTPUT_BYTES)
+        } else {
+            self.opts.observation_clip
+        }
+    }
+
     /// Clip oversized tool observations so the context stays manageable.
     pub fn compact_history(&self, session: &mut Session) {
+        let mut execute_nu_ids: HashSet<String> = HashSet::new();
+        for message in &session.messages {
+            if message.role == "assistant"
+                && let Some(calls) = &message.tool_calls
+            {
+                for call in calls {
+                    if call.function.name == "execute_nu" {
+                        execute_nu_ids.insert(call.id.clone());
+                    }
+                }
+            }
+        }
         for message in session.messages.iter_mut() {
             if message.role == "tool"
                 && let Some(content) = &message.content
-                && content.chars().count() > self.opts.observation_clip
             {
-                message.content = Some(clip(content, self.opts.observation_clip));
+                let limit = if message
+                    .tool_call_id
+                    .as_ref()
+                    .is_some_and(|id| execute_nu_ids.contains(id))
+                {
+                    self.effective_clip("execute_nu")
+                } else {
+                    self.opts.observation_clip
+                };
+                if content.chars().count() > limit {
+                    message.content = Some(clip(content, limit));
+                }
             }
         }
         if self.opts.save_sessions {
@@ -268,8 +298,7 @@ impl Agent {
         let mut schemas = self
             .tools
             .allowed_schemas(self.opts.plan_mode, &self.opts.disabled_tools);
-        if !self.opts.plan_mode
-            && let Some(mcp) = &self.mcp
+        if let Some(mcp) = &self.mcp
             && let Ok(mcp) = mcp.lock()
             && let Some(list) = schemas.as_array_mut()
         {
@@ -278,9 +307,15 @@ impl Agent {
                     .pointer("/function/name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                if !self.opts.disabled_tools.iter().any(|tool| tool == name) {
-                    list.push(schema);
+                if self.opts.disabled_tools.iter().any(|tool| tool == name) {
+                    continue;
                 }
+                if self.opts.plan_mode
+                    && (!mcp.is_codemode() || !crate::permissions::is_read_only(name))
+                {
+                    continue;
+                }
+                list.push(schema);
             }
         }
         let streamed = Arc::new(AtomicBool::new(false));
@@ -480,9 +515,10 @@ impl Agent {
                     }
                 };
                 for (index, name, outcome) in results {
+                    let clip_limit = self.effective_clip(&name);
                     self.emit(AgentEvent::ToolEnd {
                         name,
-                        output: clip(&outcome.output, self.opts.observation_clip),
+                        output: clip(&outcome.output, clip_limit),
                         is_error: outcome.is_error,
                         duration_ms: outcome.duration_ms,
                     });
@@ -505,9 +541,10 @@ impl Agent {
                     }
                 };
                 outcome.duration_ms = started.elapsed().as_millis();
+                let clip_limit = self.effective_clip(&name);
                 self.emit(AgentEvent::ToolEnd {
                     name,
-                    output: clip(&outcome.output, self.opts.observation_clip),
+                    output: clip(&outcome.output, clip_limit),
                     is_error: outcome.is_error,
                     duration_ms: outcome.duration_ms,
                 });
@@ -522,7 +559,7 @@ impl Agent {
             if let Some(todos) = outcome.todos.take() {
                 session.todos = todos;
             }
-            let mut text = clip(&outcome.output, self.opts.observation_clip);
+            let mut text = clip(&outcome.output, self.effective_clip(&call.function.name));
             if outcome.is_error {
                 text = format!("Error: {}", text);
             }
@@ -849,6 +886,8 @@ fn parallel_safe(tool: &str) -> bool {
             | "skill"
             | "todoread"
             | "ask_orackle"
+            | "search_tools"
+            | "execute_nu"
     )
 }
 

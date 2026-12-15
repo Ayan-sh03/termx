@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -17,8 +18,12 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub env: HashMap<String, String>,
     #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
     pub disabled: bool,
-    /// "stdio" is supported; other transports are skipped.
+    /// "stdio" is supported natively; "http" (Streamable HTTP) is supported in Code Mode.
     #[serde(default, rename = "type")]
     pub transport: Option<String>,
     #[serde(default)]
@@ -260,12 +265,17 @@ impl Drop for McpClient {
     }
 }
 
-/// A set of running MCP stdio servers and their tools.
+/// A set of running MCP servers and their tools (either direct stdio clients
+/// or an in-process `nucage::Sandbox` when Code Mode is enabled).
 pub struct McpManager {
     clients: Vec<McpClient>,
     tools: Vec<(String, usize, String)>, // full name, client index, original name
     pub errors: Vec<String>,
     allowed: Vec<String>,
+    codemode: bool,
+    codemode_servers: usize,
+    upstream_tools: usize,
+    sandbox: Option<Arc<nucage::Sandbox>>,
 }
 
 impl Default for McpManager {
@@ -281,16 +291,30 @@ impl McpManager {
             tools: Vec::new(),
             errors: Vec::new(),
             allowed: Vec::new(),
+            codemode: false,
+            codemode_servers: 0,
+            upstream_tools: 0,
+            sandbox: None,
         }
     }
 
     /// Start every stdio server configured in `.mcp.json`, `.termx/mcp.json`
     /// and `~/.config/termx/mcp.json`. Failures are reported but non-fatal.
+    #[allow(dead_code)]
     pub fn start(project_root: &Path, trust_project: bool) -> Self {
+        Self::start_with_options(project_root, trust_project, false)
+    }
+
+    /// Start configured MCP servers, optionally wrapping them in an in-process
+    /// `nucage::Sandbox` (Code Mode) that exposes only `search_tools` and `execute_nu`.
+    pub fn start_with_options(project_root: &Path, trust_project: bool, codemode: bool) -> Self {
         if std::env::var("TERMX_NO_MCP").ok().as_deref() == Some("1") {
             return Self::empty();
         }
         let configs = load_configs(project_root, trust_project);
+        if codemode {
+            return Self::start_codemode(configs);
+        }
         let mut manager = Self::empty();
         for (name, config) in configs {
             if config.disabled {
@@ -328,16 +352,164 @@ impl McpManager {
         manager
     }
 
+    fn start_codemode(configs: Vec<(String, McpServerConfig)>) -> Self {
+        let mut manager = Self::empty();
+        manager.codemode = true;
+
+        let mut upstream_config = nucage::UpstreamConfig::default();
+        let mut server_always_allow: HashMap<String, Vec<String>> = HashMap::new();
+
+        for (name, config) in configs {
+            if config.disabled {
+                continue;
+            }
+            match to_nucage_server(&config) {
+                Ok(server) => {
+                    server_always_allow.insert(name.clone(), config.always_allow);
+                    upstream_config.servers.insert(name, server);
+                }
+                Err(err) => {
+                    manager.errors.push(format!("{}: {}", name, err));
+                }
+            }
+        }
+
+        if upstream_config.servers.is_empty() {
+            return manager;
+        }
+
+        // `Upstreams::connect_config_resilient` creates its own Tokio runtime and
+        // calls `block_on`, so run it off any caller Tokio worker thread.
+        let connect_result = std::thread::spawn(move || {
+            nucage::Upstreams::connect_config_resilient(upstream_config)
+        })
+        .join();
+
+        let (upstreams, errs) = match connect_result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                manager.errors.push(format!("codemode: {err:#}"));
+                return manager;
+            }
+            Err(_) => {
+                manager
+                    .errors
+                    .push("codemode: upstream connection thread panicked".to_string());
+                return manager;
+            }
+        };
+
+        manager.errors.extend(errs);
+        let connected_names = upstreams.server_names();
+        manager.codemode_servers = upstreams.server_count();
+        manager.upstream_tools = upstreams.catalog().tools.len();
+
+        if manager.upstream_tools > 0 {
+            let (registry, catalog) = nucage::ToolRegistry::from_upstreams(upstreams);
+            match nucage::Sandbox::new(Arc::new(registry), catalog) {
+                Ok(sandbox) => {
+                    manager.sandbox = Some(Arc::new(sandbox));
+                    manager.allowed.push("search_tools".to_string());
+                    let allow_execute = !connected_names.is_empty()
+                        && connected_names.iter().all(|name| {
+                            server_always_allow.get(name).is_some_and(|rules| {
+                                rules.iter().any(|r| r == "*" || r == "execute_nu")
+                            })
+                        });
+                    if allow_execute {
+                        manager.allowed.push("execute_nu".to_string());
+                    }
+                }
+                Err(err) => {
+                    manager
+                        .errors
+                        .push(format!("codemode: failed to build sandbox: {err:#}"));
+                }
+            }
+        }
+
+        manager
+    }
+
+    pub fn is_codemode(&self) -> bool {
+        self.codemode
+    }
+
+    pub fn sandbox(&self) -> Option<Arc<nucage::Sandbox>> {
+        self.sandbox.clone()
+    }
+
+    pub fn upstream_tool_count(&self) -> usize {
+        self.upstream_tools
+    }
+
+    pub fn sandbox_stats(&self) -> Option<nucage::SandboxStats> {
+        self.sandbox.as_ref().map(|sandbox| sandbox.stats())
+    }
+
     pub fn server_count(&self) -> usize {
-        self.clients.len()
+        if self.codemode {
+            self.codemode_servers
+        } else {
+            self.clients.len()
+        }
     }
 
     pub fn tool_count(&self) -> usize {
-        self.tools.len()
+        if self.codemode {
+            if self.sandbox.is_some() { 2 } else { 0 }
+        } else {
+            self.tools.len()
+        }
     }
 
-    /// OpenAI tool schemas for every MCP tool.
+    /// OpenAI tool schemas for every exposed MCP tool (or the 2 nucage meta-tools in Code Mode).
     pub fn schemas(&self) -> Vec<Value> {
+        if self.codemode {
+            let Some(sandbox) = &self.sandbox else {
+                return Vec::new();
+            };
+            return vec![
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": "search_tools",
+                        "description": nucage::SEARCH_TOOLS_DESCRIPTION,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {
+                                    "type": "string",
+                                    "description": "Keyword or namespace to search for"
+                                },
+                                "detail": {
+                                    "type": "boolean",
+                                    "description": "Return full JSON schemas for top 3 matches"
+                                }
+                            },
+                            "required": ["query"]
+                        }
+                    }
+                }),
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": "execute_nu",
+                        "description": nucage::execute_nu_description(sandbox.catalog()),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "code": {
+                                    "type": "string",
+                                    "description": "Nushell pipeline calling upstream tools"
+                                }
+                            },
+                            "required": ["code"]
+                        }
+                    }
+                }),
+            ];
+        }
         let mut schemas = Vec::new();
         for client in &self.clients {
             for tool in &client.tools {
@@ -360,7 +532,15 @@ impl McpManager {
     }
 
     pub fn descriptions(&self) -> Vec<String> {
-        self.tools.iter().map(|(full, _, _)| full.clone()).collect()
+        if self.codemode {
+            if self.sandbox.is_some() {
+                vec!["search_tools".to_string(), "execute_nu".to_string()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.tools.iter().map(|(full, _, _)| full.clone()).collect()
+        }
     }
 
     pub fn call(&mut self, full_name: &str, arguments: &Value) -> Result<String, String> {
@@ -375,6 +555,66 @@ impl McpManager {
             .ok_or_else(|| "MCP client disappeared".to_string())?;
         client.call(tool, arguments)
     }
+}
+
+fn to_nucage_server(config: &McpServerConfig) -> Result<nucage::UpstreamServerConfig, String> {
+    let transport = config
+        .transport
+        .as_deref()
+        .map(|t| t.trim().to_ascii_lowercase());
+    let inferred_http = transport.is_none()
+        && config.command.trim().is_empty()
+        && config
+            .url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+
+    if inferred_http
+        || matches!(
+            transport.as_deref(),
+            Some("http" | "streamable-http" | "streamable_http")
+        )
+    {
+        let url = config
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| "no url configured".to_string())?
+            .to_string();
+        let headers: BTreeMap<String, String> = config
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        return Ok(nucage::UpstreamServerConfig::Http { url, headers });
+    }
+
+    if let Some(kind) = &transport
+        && kind != "stdio"
+    {
+        return Err(format!(
+            "transport '{}' is not supported (stdio or http only)",
+            kind
+        ));
+    }
+
+    if config.command.trim().is_empty() {
+        return Err("no command configured".to_string());
+    }
+    let mut command = Vec::with_capacity(1 + config.args.len());
+    command.push(config.command.clone());
+    command.extend(config.args.iter().cloned());
+    let env: BTreeMap<String, String> = config
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    Ok(nucage::UpstreamServerConfig::Stdio {
+        command,
+        env,
+        cwd: None,
+    })
 }
 
 fn load_configs(project_root: &Path, trust_project: bool) -> Vec<(String, McpServerConfig)> {

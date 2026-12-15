@@ -34,6 +34,7 @@ pub struct Config {
     pub compact_keep_messages: Option<usize>,
     pub permissions: PermissionsConfig,
     pub tools: ToolsConfig,
+    pub mcp: McpConfig,
     /// Per-tool output clip in characters.
     pub observation_clip: Option<usize>,
     pub request_timeout_secs: Option<u64>,
@@ -47,6 +48,14 @@ pub struct ToolsConfig {
     pub disabled: Vec<String>,
     /// Shell commands that are always denied (prefix/substring match).
     pub denied_commands: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    /// Enable in-process nucage MCP Code Mode by default.
+    #[serde(default)]
+    pub codemode: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

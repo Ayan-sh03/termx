@@ -64,6 +64,7 @@ pub struct Cli {
     pub trust: bool,
     pub allow: Vec<String>,
     pub deny: Vec<String>,
+    pub codemode: Option<bool>,
 }
 
 impl Default for Cli {
@@ -95,6 +96,7 @@ impl Default for Cli {
             trust: false,
             allow: Vec::new(),
             deny: Vec::new(),
+            codemode: None,
         }
     }
 }
@@ -230,6 +232,18 @@ impl Cli {
                 "--no-stream" => cli.stream = false,
                 "-i" | "--interactive" => cli.interactive = true,
                 "-a" | "--trust" | "--approve" => cli.trust = true,
+                "--codemode" => {
+                    let enabled = match inline_value.as_deref() {
+                        None => true,
+                        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                            "true" | "1" | "yes" | "on" => true,
+                            "false" | "0" | "no" | "off" => false,
+                            _ => return Err(format!("invalid --codemode '{}'", value)),
+                        },
+                    };
+                    cli.codemode = Some(enabled);
+                }
+                "--no-codemode" => cli.codemode = Some(false),
                 "--list-sessions" => cli.action = Action::ListSessions,
                 _ if arg.starts_with('-') => {
                     return Err(format!("unknown option '{}' (try --help)", arg));
@@ -331,6 +345,7 @@ OPTIONS:
         --format <FORMAT>           text | json | stream-json
         --config <PATH>             extra config file
     -a, --trust                     load project config and project MCP servers
+        --codemode                  enable in-process nucage MCP Code Mode (--no-codemode)
     -C, --cwd <DIR>                 run in another directory
         --no-session                do not persist the session
     -n, --name <TITLE>              session title
@@ -362,6 +377,7 @@ ENVIRONMENT:
     TERMX_API_KEY       API key fallback for any provider
     TERMX_MODEL         default model (provider env wins)
     TERMX_HOME          state directory (default: .termx)
+    TERMX_CODEMODE      enable MCP Code Mode (1|true|0|false)
 
 CONFIG:
     ~/.config/termx/config.json     global defaults
@@ -440,6 +456,15 @@ mod tests {
             parse(&["sessions", "delete", "abc"]).action,
             Action::DeleteSession("abc".into())
         );
+    }
+
+    #[test]
+    fn codemode_flags() {
+        assert_eq!(parse(&[]).codemode, None);
+        assert_eq!(parse(&["--codemode"]).codemode, Some(true));
+        assert_eq!(parse(&["--codemode=true"]).codemode, Some(true));
+        assert_eq!(parse(&["--codemode=false"]).codemode, Some(false));
+        assert_eq!(parse(&["--no-codemode"]).codemode, Some(false));
     }
 
     #[test]
