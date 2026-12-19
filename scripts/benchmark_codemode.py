@@ -16,8 +16,12 @@ Runs real `termx` release binaries against:
   5. Streamable HTTP MCP upstream (`"type": "http"`) end-to-end through
      `termx --trust --yolo --codemode` with custom headers.
   6. Config/env/CLI precedence (`--codemode`, `--no-codemode`, `--codemode=false`,
-     `TERMX_CODEMODE=1`, `config.toml`), resilient partial failure, and
+     `TERMX_CODEMODE=1`, `config.json`), resilient partial failure, and
      zero-regression native MCP (`scripts/mock_mcp_server.py` + `/mcp` status).
+  7. OpenAPI (`"type": "openapi"`) + REST shorthand (`"type": "rest"`) in `.mcp.json`,
+     zero-config `--allow-host` `http get` (with 0 `.mcp.json` servers),
+     multi-turn stateful `$cache` (0 re-fetch on turn 2), and live audit
+     compression telemetry in `stream-json` and `text` output.
 """
 
 import json
@@ -396,6 +400,102 @@ def make_openai_handler(state: MockOpenAIState):
                 else:
                     final_text = f"NATIVE_MCP_OK:{t_results[-1]}"
 
+            elif "SCENARIO_OPENAPI_AND_REST" in prompt:
+                if turn == 0:
+                    tool_calls = [
+                        {
+                            "id": "call_oa_search",
+                            "type": "function",
+                            "function": {
+                                "name": "search_tools",
+                                "arguments": json.dumps({"query": "repos", "detail": True}),
+                            },
+                        }
+                    ]
+                elif turn == 1:
+                    code = (
+                        'let r = (oa list-repos --lang rust | length); '
+                        'let top = (restapi list-items --tag core | sort-by score -r | first 2 | select id score); '
+                        '{rust_repos: $r, top_core: $top}'
+                    )
+                    tool_calls = [
+                        {
+                            "id": "call_oa_exec",
+                            "type": "function",
+                            "function": {
+                                "name": "execute_nu",
+                                "arguments": json.dumps({"code": code}),
+                            },
+                        }
+                    ]
+                else:
+                    final_text = t_results[-1]
+
+            elif "SCENARIO_ALLOW_HOST:" in prompt:
+                port = prompt.split("SCENARIO_ALLOW_HOST:", 1)[1].strip().split()[0]
+                if turn == 0:
+                    code = (
+                        f'http get "http://127.0.0.1:{port}/items?tag=core" '
+                        '| sort-by score -r | first 2 | select id score'
+                    )
+                    tool_calls = [
+                        {
+                            "id": "call_ah_get",
+                            "type": "function",
+                            "function": {
+                                "name": "execute_nu",
+                                "arguments": json.dumps({"code": code}),
+                            },
+                        }
+                    ]
+                elif turn == 1:
+                    tool_calls = [
+                        {
+                            "id": "call_ah_blocked",
+                            "type": "function",
+                            "function": {
+                                "name": "execute_nu",
+                                "arguments": json.dumps(
+                                    {"code": 'http get "http://example.com/items"'}
+                                ),
+                            },
+                        }
+                    ]
+                else:
+                    final_text = t_results[0]
+
+            elif "SCENARIO_STATEFUL_CACHE:" in prompt:
+                port = prompt.split("SCENARIO_STATEFUL_CACHE:", 1)[1].strip().split()[0]
+                if turn == 0:
+                    code = f'http get "http://127.0.0.1:{port}/items" | cache set all_items'
+                    tool_calls = [
+                        {
+                            "id": "call_cache_set",
+                            "type": "function",
+                            "function": {
+                                "name": "execute_nu",
+                                "arguments": json.dumps({"code": code}),
+                            },
+                        }
+                    ]
+                elif turn == 1:
+                    code = (
+                        '$cache.all_items | where tag == "core" '
+                        '| sort-by score -r | first 2 | select id score'
+                    )
+                    tool_calls = [
+                        {
+                            "id": "call_cache_read",
+                            "type": "function",
+                            "function": {
+                                "name": "execute_nu",
+                                "arguments": json.dumps({"code": code}),
+                            },
+                        }
+                    ]
+                else:
+                    final_text = t_results[-1]
+
             elif "SCENARIO_NOOP" in prompt:
                 final_text = "NOOP_OK"
             else:
@@ -607,6 +707,116 @@ def make_http_mcp_handler(mcp_state: StreamableHttpMcpState):
     return HttpMcpHandler
 
 
+class MockRestApiState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.paths = []
+
+    def reset(self):
+        with self.lock:
+            self.paths = []
+
+    def record(self, path):
+        with self.lock:
+            self.paths.append(path)
+
+    def count_prefix(self, prefix):
+        with self.lock:
+            return sum(1 for p in self.paths if p.startswith(prefix))
+
+
+def make_rest_api_handler(api_state: MockRestApiState, port_holder):
+    from urllib.parse import parse_qs, urlparse
+
+    padding = "x" * 180
+    repos_data = [
+        {
+            "name": f"repo-{i}",
+            "lang": "rust" if i % 2 == 0 else "python",
+            "stars": 100 + i * 7,
+            "description": f"Mock repository {i} {padding}",
+        }
+        for i in range(20)
+    ]
+    items_data = [
+        {
+            "id": f"item-{i}",
+            "tag": "core" if i % 3 == 0 else "misc",
+            "score": (i + 1) * 10,
+            "blob": f"Payload detail {i} {padding}",
+        }
+        for i in range(18)
+    ]
+
+    class RestApiHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            api_state.record(self.path)
+
+            if parsed.path == "/openapi.json":
+                spec = {
+                    "openapi": "3.0.3",
+                    "info": {"title": "Mock OA", "version": "1.0.0"},
+                    "servers": [{"url": f"http://127.0.0.1:{port_holder[0]}"}],
+                    "paths": {
+                        "/repos": {
+                            "get": {
+                                "operationId": "listRepos",
+                                "summary": "List repositories",
+                                "parameters": [
+                                    {
+                                        "name": "lang",
+                                        "in": "query",
+                                        "required": False,
+                                        "schema": {"type": "string"},
+                                    }
+                                ],
+                                "responses": {"200": {"description": "ok"}},
+                            },
+                            "post": {
+                                "operationId": "createRepo",
+                                "summary": "Create repository (write op)",
+                                "responses": {"201": {"description": "created"}},
+                            },
+                        }
+                    },
+                }
+                self._send_json(200, spec)
+                return
+
+            if parsed.path == "/repos":
+                lang = qs.get("lang", [None])[0]
+                rows = [r for r in repos_data if lang is None or r["lang"] == lang]
+                self._send_json(200, rows)
+                return
+
+            if parsed.path == "/items":
+                tag = qs.get("tag", [None])[0]
+                rows = [it for it in items_data if tag is None or it["tag"] == tag]
+                self._send_json(200, rows)
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+        def _send_json(self, code, payload):
+            data = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            self.close_connection = True
+
+    return RestApiHandler
+
+
 def run_termx(work_dir, home_dir, openai_port, extra_args, prompt=None, stdin_text=None, extra_env=None):
     env = os.environ.copy()
     env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{openai_port}/v1"
@@ -697,6 +907,15 @@ def main():
     http_mcp_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_http_mcp_handler(http_mcp_state))
     http_mcp_port = http_mcp_srv.server_address[1]
     threading.Thread(target=http_mcp_srv.serve_forever, daemon=True).start()
+
+    rest_api_state = MockRestApiState()
+    rest_port_holder = [0]
+    rest_api_srv = ThreadingHTTPServer(
+        ("127.0.0.1", 0), make_rest_api_handler(rest_api_state, rest_port_holder)
+    )
+    rest_api_port = rest_api_srv.server_address[1]
+    rest_port_holder[0] = rest_api_port
+    threading.Thread(target=rest_api_srv.serve_forever, daemon=True).start()
 
     tmp = Path(tempfile.mkdtemp(prefix="termx-codemode-bench-"))
     results = {"checks": {}}
@@ -1009,6 +1228,141 @@ def main():
         assert "broken:" in res_out, f"Resilient /mcp missing broken server error: {res_out}"
 
         # =====================================================================
+        # 7. OpenAPI + REST shorthand in .mcp.json + Audit compression telemetry
+        # =====================================================================
+        work_oa = tmp / "work_oa"
+        home_oa = tmp / "home_oa"
+        work_oa.mkdir()
+        home_oa.mkdir()
+        oa_mcp_json = {
+            "mcpServers": {
+                "oa": {
+                    "type": "openapi",
+                    "spec": f"http://127.0.0.1:{rest_api_port}/openapi.json",
+                    "allowPrivateNet": True,
+                },
+                "restapi": {
+                    "type": "rest",
+                    "baseUrl": f"http://127.0.0.1:{rest_api_port}",
+                    "allowPrivateNet": True,
+                    "endpoints": {
+                        "list_items": "GET /items?tag",
+                    },
+                },
+            }
+        }
+        (work_oa / ".mcp.json").write_text(json.dumps(oa_mcp_json, indent=2), encoding="utf-8")
+
+        rest_api_state.reset()
+        openai_state.reset()
+        proc_oa, events_oa, _ = run_termx(
+            work_oa,
+            home_oa,
+            openai_port,
+            ["--trust", "--yolo", "--codemode"],
+            prompt="SCENARIO_OPENAPI_AND_REST",
+        )
+        assert proc_oa.returncode == 0, f"OpenAPI+REST failed: {proc_oa.stderr}"
+        oa_tool_results = [e for e in events_oa if e.get("type") == "tool_result"]
+        assert len(oa_tool_results) == 2, f"Expected 2 OpenAPI+REST tool results, got {oa_tool_results}"
+        assert oa_tool_results[0]["name"] == "search_tools"
+        assert "oa list-repos" in oa_tool_results[0]["output"]
+        assert "create-repo" not in oa_tool_results[0]["output"], "readOnly default failed to filter POST op"
+        assert oa_tool_results[1]["name"] == "execute_nu" and not oa_tool_results[1]["is_error"]
+        oa_actual = json.loads(oa_tool_results[1]["output"])
+        expected_top_core = [{"id": "item-15", "score": 160}, {"id": "item-12", "score": 130}]
+        assert oa_actual == {"rust_repos": 10, "top_core": expected_top_core}, (
+            f"OpenAPI+REST result mismatch: {oa_actual}"
+        )
+        oa_telemetry = oa_tool_results[1].get("telemetry", "")
+        assert oa_telemetry.startswith("nucage: 2 calls · ") and "% saved)" in oa_telemetry, (
+            f"Missing/unexpected OpenAPI+REST audit telemetry: {oa_telemetry!r}"
+        )
+
+        # Also verify headless text mode renders the telemetry badge on stderr while stdout stays clean
+        openai_state.reset()
+        proc_oa_txt, _, _ = run_termx(
+            work_oa,
+            home_oa,
+            openai_port,
+            ["--trust", "--yolo", "--codemode", "--no-color", "-p", "SCENARIO_OPENAPI_AND_REST"],
+        )
+        assert proc_oa_txt.returncode == 0, f"OpenAPI+REST text mode failed: {proc_oa_txt.stderr}"
+        assert "nucage: 2 calls · " in proc_oa_txt.stderr and "% saved)" in proc_oa_txt.stderr, (
+            f"Text mode missing audit telemetry on stderr: {proc_oa_txt.stderr}"
+        )
+        assert "nucage:" not in proc_oa_txt.stdout, (
+            f"Audit telemetry leaked into stdout: {proc_oa_txt.stdout}"
+        )
+
+        # =====================================================================
+        # 8. Zero-config --allow-host http get (no .mcp.json servers!)
+        # =====================================================================
+        work_ah = tmp / "work_ah"
+        home_ah = tmp / "home_ah"
+        work_ah.mkdir()
+        home_ah.mkdir()
+
+        rest_api_state.reset()
+        openai_state.reset()
+        proc_ah, events_ah, _ = run_termx(
+            work_ah,
+            home_ah,
+            openai_port,
+            ["--yolo", "--allow-host", "127.0.0.1", "--allow-private-net"],
+            prompt=f"SCENARIO_ALLOW_HOST:{rest_api_port}",
+        )
+        assert proc_ah.returncode == 0, f"--allow-host failed: {proc_ah.stderr}"
+        reqs_ah = openai_state.snapshot()
+        m_ah = analyze_turn0(reqs_ah[0])
+        assert set(m_ah["mcp_tool_names"]) == {"search_tools", "execute_nu"}, (
+            f"--allow-host did not enable Code Mode: {m_ah['mcp_tool_names']}"
+        )
+        ah_results = [e for e in events_ah if e.get("type") == "tool_result"]
+        assert len(ah_results) == 2, f"Expected 2 --allow-host tool results, got {ah_results}"
+        assert not ah_results[0]["is_error"]
+        assert json.loads(ah_results[0]["output"]) == expected_top_core
+        ah_telemetry = ah_results[0].get("telemetry", "")
+        assert ah_telemetry.startswith("nucage: 1 call · ") and "% saved)" in ah_telemetry, (
+            f"Missing/unexpected --allow-host telemetry: {ah_telemetry!r}"
+        )
+        assert ah_results[1]["is_error"] is True
+        ah_blocked_payload = json.loads(ah_results[1]["output"])
+        assert ah_blocked_payload.get("kind") == "sandbox_error", (
+            f"Disallowed host did not return sandbox_error: {ah_blocked_payload}"
+        )
+
+        # =====================================================================
+        # 9. Multi-turn stateful $cache (turn 1 cache set, turn 2 $cache.<key> = 0 re-fetch)
+        # =====================================================================
+        rest_api_state.reset()
+        openai_state.reset()
+        proc_cache, events_cache, _ = run_termx(
+            work_ah,
+            home_ah,
+            openai_port,
+            ["--yolo", "--allow-host", "127.0.0.1", "--allow-private-net"],
+            prompt=f"SCENARIO_STATEFUL_CACHE:{rest_api_port}",
+        )
+        assert proc_cache.returncode == 0, f"Stateful $cache failed: {proc_cache.stderr}"
+        cache_results = [e for e in events_cache if e.get("type") == "tool_result"]
+        assert len(cache_results) == 2, f"Expected 2 $cache tool results, got {cache_results}"
+        assert not cache_results[0]["is_error"] and not cache_results[1]["is_error"]
+        turn1_meta = json.loads(cache_results[0]["output"])
+        assert turn1_meta.get("key") == "all_items" and turn1_meta.get("rows") == 18, (
+            f"Unexpected cache set metadata: {turn1_meta}"
+        )
+        turn2_val = json.loads(cache_results[1]["output"])
+        assert turn2_val == expected_top_core, f"$cache read mismatch: {turn2_val}"
+        assert rest_api_state.count_prefix("/items") == 1, (
+            f"Expected exactly 1 HTTP fetch across 2 turns, saw {rest_api_state.count_prefix('/items')}"
+        )
+        cache_turn2_tel = cache_results[1].get("telemetry", "")
+        assert "0 calls" in cache_turn2_tel and "1 cached key" in cache_turn2_tel, (
+            f"Unexpected turn-2 $cache telemetry: {cache_turn2_tel!r}"
+        )
+
+        # =====================================================================
         # Summary Report
         # =====================================================================
         mcp_byte_savings_pct = (1.0 - m_cm["mcp_tools_bytes"] / m_direct["mcp_tools_bytes"]) * 100.0
@@ -1051,12 +1405,20 @@ def main():
                 "custom_header_verified": True,
                 "result": http_actual,
             },
+            "openapi_and_rest": {
+                "result": oa_actual,
+                "telemetry": oa_telemetry,
+                "allow_host_telemetry": ah_telemetry,
+                "stateful_cache_fetches": rest_api_state.count_prefix("/items"),
+                "stateful_cache_turn2_telemetry": cache_turn2_tel,
+            },
             "all_passed": True,
         }
         print(json.dumps(report, indent=2))
     finally:
         openai_srv.shutdown()
         http_mcp_srv.shutdown()
+        rest_api_srv.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
 
 
