@@ -65,6 +65,10 @@ pub struct Cli {
     pub allow: Vec<String>,
     pub deny: Vec<String>,
     pub codemode: Option<bool>,
+    pub allow_hosts: Vec<String>,
+    pub presets: Vec<String>,
+    pub http_cache_ttl: Option<u64>,
+    pub allow_private_net: bool,
 }
 
 impl Default for Cli {
@@ -97,6 +101,10 @@ impl Default for Cli {
             allow: Vec::new(),
             deny: Vec::new(),
             codemode: None,
+            allow_hosts: Vec::new(),
+            presets: Vec::new(),
+            http_cache_ttl: None,
+            allow_private_net: false,
         }
     }
 }
@@ -244,6 +252,22 @@ impl Cli {
                     cli.codemode = Some(enabled);
                 }
                 "--no-codemode" => cli.codemode = Some(false),
+                "--allow-host" => {
+                    let value = take_value(&flag)?;
+                    cli.allow_hosts.extend(split_rules(&value));
+                }
+                "--preset" => {
+                    let value = take_value(&flag)?;
+                    cli.presets.extend(split_rules(&value));
+                }
+                "--http-cache-ttl" => {
+                    let value = take_value(&flag)?;
+                    let secs: u64 = value
+                        .parse()
+                        .map_err(|_| format!("invalid --http-cache-ttl '{}'", value))?;
+                    cli.http_cache_ttl = Some(secs);
+                }
+                "--allow-private-net" => cli.allow_private_net = true,
                 "--list-sessions" => cli.action = Action::ListSessions,
                 _ if arg.starts_with('-') => {
                     return Err(format!("unknown option '{}' (try --help)", arg));
@@ -346,6 +370,10 @@ OPTIONS:
         --config <PATH>             extra config file
     -a, --trust                     load project config and project MCP servers
         --codemode                  enable in-process nucage MCP Code Mode (--no-codemode)
+        --allow-host <HOST>         allow read-only `http get` to HOST in Code Mode (repeatable)
+        --preset <NAME>             load built-in REST API preset in Code Mode (repeatable)
+        --http-cache-ttl <SECS>     cache HTTP GET responses in Code Mode for SECS seconds
+        --allow-private-net         allow private/loopback targets for Code Mode HTTP upstreams
     -C, --cwd <DIR>                 run in another directory
         --no-session                do not persist the session
     -n, --name <TITLE>              session title
@@ -465,6 +493,27 @@ mod tests {
         assert_eq!(parse(&["--codemode=true"]).codemode, Some(true));
         assert_eq!(parse(&["--codemode=false"]).codemode, Some(false));
         assert_eq!(parse(&["--no-codemode"]).codemode, Some(false));
+    }
+
+    #[test]
+    fn codemode_http_and_preset_flags() {
+        let cli = parse(&[
+            "--allow-host",
+            "api.openalex.org",
+            "--allow-host=api.github.com",
+            "--preset",
+            "hn",
+            "--preset",
+            "github,crates",
+            "--http-cache-ttl",
+            "300",
+            "--allow-private-net",
+        ]);
+        assert_eq!(cli.allow_hosts, vec!["api.openalex.org", "api.github.com"]);
+        assert_eq!(cli.presets, vec!["hn", "github", "crates"]);
+        assert_eq!(cli.http_cache_ttl, Some(300));
+        assert!(cli.allow_private_net);
+        assert!(Cli::parse_from(vec!["--http-cache-ttl".into(), "nope".into()]).is_err());
     }
 
     #[test]

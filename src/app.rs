@@ -11,7 +11,7 @@ use crate::cancel::Cancellation;
 use crate::cli::{Action, Cli, OutputFormat};
 use crate::config::{self, Config, LoadedConfig};
 use crate::input;
-use crate::mcp::McpManager;
+use crate::mcp::{CodeModeOptions, McpManager};
 use crate::permissions::{PermissionMode, Permissions};
 use crate::session::{Session, SessionStore};
 use crate::snapshot::SnapshotStore;
@@ -145,23 +145,41 @@ impl App {
         refresh_system_prompt(&mut session, &system_prompt);
 
         let wants_mcp = matches!(&cli.action, Action::Interactive | Action::Run(_));
+        let mut allow_hosts = config.mcp.allow_hosts.clone();
+        allow_hosts.extend(cli.allow_hosts.iter().cloned());
+        let mut presets = config.mcp.presets.clone();
+        presets.extend(cli.presets.iter().cloned());
+        let http_cache_ttl_secs = cli.http_cache_ttl.or(config.mcp.http_cache_ttl_secs);
+        let implies_codemode = !cli.allow_hosts.is_empty() || !cli.presets.is_empty();
         let codemode = cli
             .codemode
             .or_else(|| parse_env_bool("TERMX_CODEMODE"))
             .or(config.mcp.codemode)
-            .unwrap_or(false);
+            .unwrap_or(implies_codemode);
+        let codemode_opts = CodeModeOptions {
+            enabled: codemode,
+            allow_hosts,
+            presets,
+            http_cache_ttl_secs,
+            allow_private_net: cli.allow_private_net,
+        };
         let mcp_manager = if wants_mcp {
-            McpManager::start_with_options(&loaded.project_root, loaded.project_trusted, codemode)
+            McpManager::start_with_codemode(
+                &loaded.project_root,
+                loaded.project_trusted,
+                codemode_opts,
+            )
         } else {
             McpManager::empty()
         };
         if cli.verbose {
             if mcp_manager.is_codemode() {
                 eprintln!(
-                    "termx: mcp codemode=on servers={} upstream_tools={} exposed_tools={} errors={}",
+                    "termx: mcp codemode=on servers={} upstream_tools={} exposed_tools={} allow_hosts={} errors={}",
                     mcp_manager.server_count(),
                     mcp_manager.upstream_tool_count(),
                     mcp_manager.tool_count(),
+                    mcp_manager.allowed_hosts().len(),
                     mcp_manager.errors.len()
                 );
             } else {
@@ -902,6 +920,21 @@ impl App {
                                     stats.timeouts
                                 );
                             }
+                            if !manager.allowed_hosts().is_empty() {
+                                println!(
+                                    "  {} {}",
+                                    ui::dim("allow_hosts:"),
+                                    manager.allowed_hosts().join(", ")
+                                );
+                            }
+                            let session_keys = manager.session_keys();
+                            if !session_keys.is_empty() {
+                                println!(
+                                    "  {} {}",
+                                    ui::dim("session_cache:"),
+                                    session_keys.join(", ")
+                                );
+                            }
                         } else {
                             println!(
                                 "{} {} server(s), {} tool(s)",
@@ -1330,9 +1363,13 @@ fn console_sink_with(tool_stderr: bool) -> EventSink {
             output,
             is_error,
             duration_ms,
+            telemetry,
         } => {
             let mut text = String::new();
-            if duration_ms > 1500 {
+            if let Some(badge) = &telemetry {
+                text.push_str(&ui::format_tool_telemetry(badge));
+                text.push('\n');
+            } else if duration_ms > 1500 {
                 text.push_str(&ui::dim(format!(
                     "  ({:.1}s)\n",
                     duration_ms as f64 / 1000.0
@@ -1398,13 +1435,20 @@ pub fn stream_json_sink() -> EventSink {
                 output,
                 is_error,
                 duration_ms,
-            } => json!({
-                "type": "tool_result",
-                "name": name,
-                "output": output,
-                "is_error": is_error,
-                "duration_ms": duration_ms,
-            }),
+                telemetry,
+            } => {
+                let mut obj = json!({
+                    "type": "tool_result",
+                    "name": name,
+                    "output": output,
+                    "is_error": is_error,
+                    "duration_ms": duration_ms,
+                });
+                if let Some(badge) = telemetry {
+                    obj["telemetry"] = json!(badge);
+                }
+                obj
+            }
             AgentEvent::Info(message) => json!({"type": "info", "message": message}),
             AgentEvent::Usage(usage) => json!({"type": "usage", "usage": usage}),
             AgentEvent::Compacted {
@@ -1499,6 +1543,7 @@ mod tests {
             output: "x".into(),
             is_error: false,
             duration_ms: 1,
+            telemetry: None,
         });
     }
 

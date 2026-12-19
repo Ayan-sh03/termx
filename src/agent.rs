@@ -69,6 +69,7 @@ pub enum AgentEvent {
         output: String,
         is_error: bool,
         duration_ms: u128,
+        telemetry: Option<String>,
     },
     Info(String),
     Usage(Usage),
@@ -521,6 +522,7 @@ impl Agent {
                         output: clip(&outcome.output, clip_limit),
                         is_error: outcome.is_error,
                         duration_ms: outcome.duration_ms,
+                        telemetry: outcome.telemetry.clone(),
                     });
                     outcomes[index] = Some(outcome);
                 }
@@ -547,6 +549,7 @@ impl Agent {
                     output: clip(&outcome.output, clip_limit),
                     is_error: outcome.is_error,
                     duration_ms: outcome.duration_ms,
+                    telemetry: outcome.telemetry.clone(),
                 });
                 outcomes[index] = Some(outcome);
             }

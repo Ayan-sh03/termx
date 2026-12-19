@@ -94,6 +94,10 @@ pub fn format_tool_start(name: &str, summary: &str) -> String {
     }
 }
 
+pub fn format_tool_telemetry(telemetry: &str) -> String {
+    cyan(format!("  {}", telemetry))
+}
+
 pub fn format_tool_end(output: &str, is_error: bool) -> String {
     let preview = preview_lines(output, 6);
     if preview.trim().is_empty() {

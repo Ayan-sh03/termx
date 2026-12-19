@@ -56,6 +56,15 @@ pub struct McpConfig {
     /// Enable in-process nucage MCP Code Mode by default.
     #[serde(default)]
     pub codemode: Option<bool>,
+    /// Allowlisted hosts for read-only `http get` in Code Mode.
+    #[serde(default, alias = "allowHosts")]
+    pub allow_hosts: Vec<String>,
+    /// Built-in REST API presets to load in Code Mode (e.g. "hn", "github", "openalex").
+    #[serde(default)]
+    pub presets: Vec<String>,
+    /// Optional HTTP GET response cache TTL in seconds for Code Mode upstreams.
+    #[serde(default, alias = "httpCacheTtlSecs", alias = "cacheTtlSecs")]
+    pub http_cache_ttl_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

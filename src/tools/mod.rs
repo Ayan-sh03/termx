@@ -77,6 +77,7 @@ pub struct ToolOutcome {
     pub is_error: bool,
     pub todos: Option<Vec<Todo>>,
     pub duration_ms: u128,
+    pub telemetry: Option<String>,
 }
 
 impl ToolOutcome {
@@ -86,6 +87,7 @@ impl ToolOutcome {
             is_error: false,
             todos: None,
             duration_ms: 0,
+            telemetry: None,
         }
     }
 
@@ -95,11 +97,17 @@ impl ToolOutcome {
             is_error: true,
             todos: None,
             duration_ms: 0,
+            telemetry: None,
         }
     }
 
     pub fn with_todos(mut self, todos: Vec<Todo>) -> Self {
         self.todos = Some(todos);
+        self
+    }
+
+    pub fn with_telemetry(mut self, telemetry: Option<String>) -> Self {
+        self.telemetry = telemetry;
         self
     }
 }
@@ -357,9 +365,15 @@ async fn execute_codemode_nu(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         return ToolOutcome::error("execute_nu requires a 'code' string");
     };
     let code = code.to_string();
-    let result = tokio::task::spawn_blocking(move || sandbox.execute(&code)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        sandbox.execute_with_options(&code, nucage::ExecOptions::default())
+    })
+    .await;
     match result {
-        Ok(Ok(out)) => ToolOutcome::ok(out.json),
+        Ok(Ok(out)) => {
+            let telemetry = crate::mcp::format_exec_audit(&out.audit);
+            ToolOutcome::ok(out.json).with_telemetry(telemetry)
+        }
         Ok(Err(err)) => ToolOutcome::error(err.to_string()),
         Err(err) => ToolOutcome::error(format!("execute_nu task failed: {}", err)),
     }
