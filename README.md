@@ -177,7 +177,12 @@ Layers (later wins):
     "deny": ["write_file(.env)", "bash(rm -rf *)"]
   },
   "tools": { "disabled": ["websearch"] },
-  "mcp": { "codemode": true },
+  "mcp": {
+    "codemode": true,
+    "allow_hosts": ["api.openalex.org"],
+    "presets": ["hn"],
+    "http_cache_ttl_secs": 300
+  },
   "ui": { "color": true, "show_banner": true }
 }
 ```
@@ -272,22 +277,36 @@ MCP startup. Project MCP config requires `--trust` because it spawns commands.
 ### MCP Code Mode (`--codemode`, powered by `nucage`)
 
 Pass `--codemode` (or set `TERMX_CODEMODE=1` or `"mcp": { "codemode": true }` in
-config; precedence is CLI > env > config > `false`) to run all configured MCP
-servers inside an embedded in-process [`nucage`](https://github.com/Ayan-sh03/nucage)
-Nushell sandbox instead of sending every upstream tool schema to the LLM.
+config; precedence is CLI > env > config > `false`) to run MCP, OpenAPI, and
+REST upstreams inside an in-process [`nucage`](https://github.com/Ayan-sh03/nucage)
+Nushell sandbox. Passing `--allow-host` or `--preset` also turns on Code Mode.
 
 ```sh
 termx --trust --yolo --codemode -p "summarize P1 incidents per team"
 termx --trust --codemode --plan -p "list available CI tools"   # search_tools only
+termx --yolo --allow-host api.openalex.org -p "find top cited papers"
+termx --yolo --preset hn --http-cache-ttl 300 -p "search recent Rust stories"
 ```
 
 - **Two tools instead of 60+**: exposes only `search_tools` (read-only, allowed
   in `--plan` mode) and `execute_nu` (sandboxed Nushell pipeline returning
   compact JSON <= 32 KiB, 10s hard `Signals` timeout, zero OS/file/net access).
-- **Streamable HTTP upstreams**: `--codemode` supports both `stdio` and
-  `"type": "http"` servers with custom headers.
-- **Live telemetry**: `/mcp` shows `codemode: on (nucage in-process)`, upstream
-  tool count, and sandbox stats (`execs`, `cache_hits`, `errors`, `timeouts`).
+- **MCP, OpenAPI, and REST in `.mcp.json`**: Code Mode supports `stdio`,
+  `"type": "http"`, `"type": "openapi"` (with `spec`, optional `baseUrl`,
+  `readOnly`, `allowMethods`, `includeTags`, `includePaths`, `cacheTtlSecs`),
+  and `"type": "rest"` (with `baseUrl` and `endpoints`). Top-level `allowHosts`,
+  `presets`, and `cacheTtlSecs` also work in `.mcp.json`.
+- **Zero-config HTTP and presets**: use `--allow-host <HOST>` (repeatable) for
+  read-only `http get`, `--preset <NAME>` (repeatable) for built-in REST APIs
+  (`github`, `hn`, `openalex`, `wikipedia`, `crates`, `pypi`, `npm`), and
+  `--http-cache-ttl <SECS>` to cache HTTP GET responses.
+- **Stateful `$cache`**: inside `execute_nu`, run `... | cache set <key>` to
+  store large API responses in the sandbox and return a small schema summary.
+  Later turns read `$cache.<key>` with zero re-fetch.
+- **Live audit telemetry**: `execute_nu` prints a compact compression line in
+  the UI (for example `nucage: 14 calls · 4.8 MB → 5.0 KB (99.9% saved) · 3752ms`)
+  while keeping the tool JSON sent to the model minimal. `/mcp` shows upstream
+  counts, allowed hosts, session cache keys, and sandbox stats.
 
 Verified 60-tool enterprise MCP harness (`python3 scripts/benchmark_codemode.py`):
 
