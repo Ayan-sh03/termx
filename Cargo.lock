@@ -2432,6 +2432,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "flate2",
+ "libc",
  "miette",
  "nu-cmd-lang",
  "nu-command",
@@ -2442,6 +2444,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tiktoken-rs",
  "tokio",
  "tracing",

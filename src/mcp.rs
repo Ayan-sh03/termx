@@ -23,7 +23,7 @@ pub struct McpServerConfig {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub disabled: bool,
-    /// "stdio" is supported natively; "http" (Streamable HTTP) is supported in Code Mode.
+    /// "stdio" is supported natively; "http", "openapi", and "rest" are supported in Code Mode.
     #[serde(default, rename = "type")]
     pub transport: Option<String>,
     #[serde(default)]
@@ -31,12 +31,75 @@ pub struct McpServerConfig {
     /// Tool names that should be auto-approved (Claude/Cursor style).
     #[serde(default, rename = "alwaysAllow")]
     pub always_allow: Vec<String>,
+    /// OpenAPI 3.0/3.1 spec path or URL (`"type": "openapi"` or inferred when set).
+    #[serde(default)]
+    pub spec: Option<String>,
+    /// Base URL override for OpenAPI or base URL for REST shorthand.
+    #[serde(default, alias = "baseUrl")]
+    pub base_url: Option<String>,
+    /// Defaults to `true` (GET/HEAD only) for OpenAPI/REST upstreams.
+    #[serde(default, alias = "readOnly")]
+    pub read_only: Option<bool>,
+    /// Explicit HTTP method allowlist (overrides `read_only` when non-empty).
+    #[serde(default, alias = "allowMethods")]
+    pub allow_methods: Vec<String>,
+    /// OpenAPI tag filter (case-insensitive).
+    #[serde(default, alias = "includeTags")]
+    pub include_tags: Vec<String>,
+    /// OpenAPI path prefix or `*` glob filter.
+    #[serde(default, alias = "includePaths")]
+    pub include_paths: Vec<String>,
+    /// Allow private/loopback network targets for OpenAPI/REST upstreams.
+    #[serde(default, alias = "allowPrivateNet")]
+    pub allow_private_net: bool,
+    /// Per-request HTTP timeout override in milliseconds for OpenAPI/REST upstreams.
+    #[serde(default, alias = "timeoutMs")]
+    pub timeout_ms: Option<u64>,
+    /// Maximum concurrent in-flight HTTP requests for OpenAPI/REST upstreams.
+    #[serde(default, alias = "maxConcurrency")]
+    pub max_concurrency: Option<usize>,
+    /// Maximum automatic retries on short rate limits for OpenAPI/REST upstreams.
+    #[serde(default, alias = "maxRetries")]
+    pub max_retries: Option<usize>,
+    /// Optional HTTP GET response cache TTL in seconds.
+    #[serde(default, alias = "cacheTtlSecs")]
+    pub cache_ttl_secs: Option<u64>,
+    /// Compact REST shorthand endpoint map (`"type": "rest"` or inferred when non-empty).
+    #[serde(default)]
+    pub endpoints: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Default)]
 struct McpFile {
     #[serde(default, rename = "mcpServers", alias = "servers")]
     servers: HashMap<String, McpServerConfig>,
+    #[serde(default, rename = "allowHosts", alias = "allow_hosts")]
+    allow_hosts: Vec<String>,
+    #[serde(default)]
+    presets: Vec<String>,
+    #[serde(default, rename = "cacheTtlSecs", alias = "cache_ttl_secs")]
+    cache_ttl_secs: Option<u64>,
+    #[serde(default, rename = "allowPrivateNet", alias = "allow_private_net")]
+    allow_private_net: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LoadedMcpConfigs {
+    servers: Vec<(String, McpServerConfig)>,
+    allow_hosts: Vec<String>,
+    presets: Vec<String>,
+    cache_ttl_secs: Option<u64>,
+    allow_private_net: bool,
+}
+
+/// Options controlling in-process `nucage` Code Mode startup.
+#[derive(Clone, Debug, Default)]
+pub struct CodeModeOptions {
+    pub enabled: bool,
+    pub allow_hosts: Vec<String>,
+    pub presets: Vec<String>,
+    pub http_cache_ttl_secs: Option<u64>,
+    pub allow_private_net: bool,
 }
 
 pub struct McpTool {
@@ -275,6 +338,7 @@ pub struct McpManager {
     codemode: bool,
     codemode_servers: usize,
     upstream_tools: usize,
+    allowed_hosts: Vec<String>,
     sandbox: Option<Arc<nucage::Sandbox>>,
 }
 
@@ -294,6 +358,7 @@ impl McpManager {
             codemode: false,
             codemode_servers: 0,
             upstream_tools: 0,
+            allowed_hosts: Vec::new(),
             sandbox: None,
         }
     }
@@ -307,16 +372,34 @@ impl McpManager {
 
     /// Start configured MCP servers, optionally wrapping them in an in-process
     /// `nucage::Sandbox` (Code Mode) that exposes only `search_tools` and `execute_nu`.
+    #[allow(dead_code)]
     pub fn start_with_options(project_root: &Path, trust_project: bool, codemode: bool) -> Self {
+        Self::start_with_codemode(
+            project_root,
+            trust_project,
+            CodeModeOptions {
+                enabled: codemode,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Start configured MCP/OpenAPI/REST servers with full Code Mode options
+    /// (built-in presets, `--allow-host`, HTTP response cache TTL).
+    pub fn start_with_codemode(
+        project_root: &Path,
+        trust_project: bool,
+        options: CodeModeOptions,
+    ) -> Self {
         if std::env::var("TERMX_NO_MCP").ok().as_deref() == Some("1") {
             return Self::empty();
         }
-        let configs = load_configs(project_root, trust_project);
-        if codemode {
-            return Self::start_codemode(configs);
+        let loaded = load_mcp_configs(project_root, trust_project);
+        if options.enabled {
+            return Self::start_codemode(loaded, options);
         }
         let mut manager = Self::empty();
-        for (name, config) in configs {
+        for (name, config) in loaded.servers {
             if config.disabled {
                 continue;
             }
@@ -352,18 +435,28 @@ impl McpManager {
         manager
     }
 
-    fn start_codemode(configs: Vec<(String, McpServerConfig)>) -> Self {
+    fn start_codemode(loaded: LoadedMcpConfigs, options: CodeModeOptions) -> Self {
         let mut manager = Self::empty();
         manager.codemode = true;
+
+        let effective_cache_ttl = options.http_cache_ttl_secs.or(loaded.cache_ttl_secs);
+        let allow_private_net = options.allow_private_net || loaded.allow_private_net;
+
+        let mut allow_hosts = merge_unique_ci(&loaded.allow_hosts, &options.allow_hosts);
+        allow_hosts.retain(|h| !h.is_empty());
+
+        let mut raw_presets = loaded.presets;
+        raw_presets.extend(options.presets);
+        let preset_names = merge_unique_ci(&[], &nucage::parse_preset_names(&raw_presets));
 
         let mut upstream_config = nucage::UpstreamConfig::default();
         let mut server_always_allow: HashMap<String, Vec<String>> = HashMap::new();
 
-        for (name, config) in configs {
+        for (name, config) in loaded.servers {
             if config.disabled {
                 continue;
             }
-            match to_nucage_server(&config) {
+            match to_nucage_server(&config, effective_cache_ttl) {
                 Ok(server) => {
                     server_always_allow.insert(name.clone(), config.always_allow);
                     upstream_config.servers.insert(name, server);
@@ -374,40 +467,93 @@ impl McpManager {
             }
         }
 
-        if upstream_config.servers.is_empty() {
+        for preset in preset_names {
+            match nucage::build_preset(&preset, effective_cache_ttl) {
+                Ok((name, rest_cfg)) => {
+                    upstream_config
+                        .servers
+                        .entry(name)
+                        .or_insert(nucage::UpstreamServerConfig::Rest(rest_cfg));
+                }
+                Err(err) => {
+                    manager.errors.push(format!("preset '{}': {err:#}", preset));
+                }
+            }
+        }
+
+        if upstream_config.servers.is_empty() && allow_hosts.is_empty() {
             return manager;
         }
 
-        // `Upstreams::connect_config_resilient` creates its own Tokio runtime and
-        // calls `block_on`, so run it off any caller Tokio worker thread.
-        let connect_result = std::thread::spawn(move || {
-            nucage::Upstreams::connect_config_resilient(upstream_config)
-        })
-        .join();
+        let (connected_names, registry, catalog) = if !upstream_config.servers.is_empty() {
+            // `Upstreams::connect_config_resilient` creates its own Tokio runtime and
+            // calls `block_on`, so run it off any caller Tokio worker thread.
+            let connect_result = std::thread::spawn(move || {
+                nucage::Upstreams::connect_config_resilient(upstream_config)
+            })
+            .join();
 
-        let (upstreams, errs) = match connect_result {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                manager.errors.push(format!("codemode: {err:#}"));
-                return manager;
-            }
-            Err(_) => {
-                manager
-                    .errors
-                    .push("codemode: upstream connection thread panicked".to_string());
-                return manager;
+            let (upstreams, errs) = match connect_result {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    manager.errors.push(format!("codemode: {err:#}"));
+                    return manager;
+                }
+                Err(_) => {
+                    manager
+                        .errors
+                        .push("codemode: upstream connection thread panicked".to_string());
+                    return manager;
+                }
+            };
+
+            manager.errors.extend(errs);
+            let connected_names = upstreams.server_names();
+            manager.codemode_servers = upstreams.server_count();
+            manager.upstream_tools = upstreams.catalog().tools.len();
+            let (registry, catalog) = nucage::ToolRegistry::from_upstreams(upstreams);
+            (connected_names, registry, catalog)
+        } else {
+            (
+                Vec::new(),
+                nucage::ToolRegistry::from_json_value(Value::Null),
+                nucage::Catalog { tools: Vec::new() },
+            )
+        };
+
+        let timeout = nucage::Sandbox::default_timeout();
+        let http_client = if allow_hosts.is_empty() {
+            None
+        } else {
+            match nucage::HostHttpClient::new(
+                allow_hosts.clone(),
+                allow_private_net,
+                timeout,
+                nucage::MAX_UPSTREAM_BYTES,
+                8,
+            ) {
+                Ok(client) => {
+                    let client =
+                        client.with_cache_ttl(effective_cache_ttl.map(Duration::from_secs));
+                    Some(Arc::new(client))
+                }
+                Err(err) => {
+                    manager.errors.push(format!(
+                        "codemode: failed to build host HTTP client: {err:#}"
+                    ));
+                    None
+                }
             }
         };
 
-        manager.errors.extend(errs);
-        let connected_names = upstreams.server_names();
-        manager.codemode_servers = upstreams.server_count();
-        manager.upstream_tools = upstreams.catalog().tools.len();
-
-        if manager.upstream_tools > 0 {
-            let (registry, catalog) = nucage::ToolRegistry::from_upstreams(upstreams);
-            match nucage::Sandbox::new(Arc::new(registry), catalog) {
+        if manager.upstream_tools > 0 || http_client.is_some() {
+            let has_http = http_client.is_some();
+            match nucage::Sandbox::with_host_http(Arc::new(registry), catalog, http_client, timeout)
+            {
                 Ok(sandbox) => {
+                    if has_http {
+                        manager.allowed_hosts = allow_hosts;
+                    }
                     manager.sandbox = Some(Arc::new(sandbox));
                     manager.allowed.push("search_tools".to_string());
                     let allow_execute = !connected_names.is_empty()
@@ -443,6 +589,17 @@ impl McpManager {
         self.upstream_tools
     }
 
+    pub fn allowed_hosts(&self) -> &[String] {
+        &self.allowed_hosts
+    }
+
+    pub fn session_keys(&self) -> Vec<String> {
+        self.sandbox
+            .as_ref()
+            .map(|sandbox| sandbox.session_keys())
+            .unwrap_or_default()
+    }
+
     pub fn sandbox_stats(&self) -> Option<nucage::SandboxStats> {
         self.sandbox.as_ref().map(|sandbox| sandbox.stats())
     }
@@ -469,6 +626,13 @@ impl McpManager {
             let Some(sandbox) = &self.sandbox else {
                 return Vec::new();
             };
+            let mut execute_desc = nucage::execute_nu_description(sandbox.catalog());
+            if !self.allowed_hosts.is_empty() {
+                execute_desc.push_str(&format!(
+                    "\nAllowed HTTP hosts via `http get <url>`: {}.",
+                    self.allowed_hosts.join(", ")
+                ));
+            }
             return vec![
                 json!({
                     "type": "function",
@@ -495,7 +659,7 @@ impl McpManager {
                     "type": "function",
                     "function": {
                         "name": "execute_nu",
-                        "description": nucage::execute_nu_description(sandbox.catalog()),
+                        "description": execute_desc,
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -557,17 +721,172 @@ impl McpManager {
     }
 }
 
-fn to_nucage_server(config: &McpServerConfig) -> Result<nucage::UpstreamServerConfig, String> {
+/// Format a compact, human-readable compression/cache telemetry line for `execute_nu`.
+/// Returns `None` when no upstream calls, cache hits, upstream bytes, or session keys occurred.
+pub fn format_exec_audit(audit: &nucage::ExecAudit) -> Option<String> {
+    if audit.upstream_calls == 0
+        && audit.cache_hits == 0
+        && audit.response_bytes == 0
+        && audit.session_keys == 0
+    {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if audit.upstream_calls > 0 || audit.cache_hits == 0 {
+        let label = if audit.upstream_calls == 1 {
+            "call"
+        } else {
+            "calls"
+        };
+        parts.push(format!("{} {}", audit.upstream_calls, label));
+    }
+    if audit.response_bytes > 0 {
+        let raw = format_bytes(audit.response_bytes);
+        let out = format_bytes(audit.output_bytes);
+        if audit.response_bytes > audit.output_bytes {
+            let saved_pct =
+                (1.0 - (audit.output_bytes as f64 / audit.response_bytes as f64)) * 100.0;
+            parts.push(format!("{raw} → {out} ({saved_pct:.1}% saved)"));
+        } else {
+            parts.push(format!("{raw} → {out}"));
+        }
+    }
+    parts.push(format!("{}ms", audit.elapsed_ms));
+    if audit.cache_hits > 0 {
+        parts.push(format!("{} cached", audit.cache_hits));
+    }
+    if audit.session_keys > 0 {
+        let key_label = if audit.session_keys == 1 {
+            "cached key"
+        } else {
+            "cached keys"
+        };
+        parts.push(format!("{} {}", audit.session_keys, key_label));
+    }
+    Some(format!("nucage: {}", parts.join(" · ")))
+}
+
+fn format_bytes(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes as f64 >= KB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn merge_unique_ci(first: &[String], second: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in first.iter().chain(second.iter()) {
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn to_nucage_server(
+    config: &McpServerConfig,
+    default_cache_ttl_secs: Option<u64>,
+) -> Result<nucage::UpstreamServerConfig, String> {
     let transport = config
         .transport
         .as_deref()
         .map(|t| t.trim().to_ascii_lowercase());
+    let has_spec = config.spec.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let inferred_openapi = transport.is_none() && has_spec;
+    let inferred_rest = transport.is_none() && !has_spec && !config.endpoints.is_empty();
     let inferred_http = transport.is_none()
+        && !has_spec
+        && config.endpoints.is_empty()
         && config.command.trim().is_empty()
-        && config
-            .url
+        && config.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+
+    if inferred_openapi || transport.as_deref() == Some("openapi") {
+        let spec = config
+            .spec
             .as_deref()
-            .is_some_and(|u| !u.trim().is_empty());
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "no spec configured".to_string())?
+            .to_string();
+        let base_url = config
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string);
+        let headers: BTreeMap<String, String> = config
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let timeout_ms = config
+            .timeout_ms
+            .or_else(|| config.timeout.map(|secs| secs.saturating_mul(1000)));
+        return Ok(nucage::UpstreamServerConfig::OpenApi(
+            nucage::OpenApiConfig {
+                spec,
+                base_url,
+                headers,
+                read_only: config.read_only.unwrap_or(true),
+                allow_methods: config.allow_methods.clone(),
+                include_tags: config.include_tags.clone(),
+                include_paths: config.include_paths.clone(),
+                allow_private_net: config.allow_private_net,
+                timeout_ms,
+                max_concurrency: config.max_concurrency,
+                max_retries: config.max_retries,
+                cache_ttl_secs: config.cache_ttl_secs.or(default_cache_ttl_secs),
+            },
+        ));
+    }
+
+    if inferred_rest || transport.as_deref() == Some("rest") {
+        let base_url = config
+            .base_url
+            .as_deref()
+            .or(config.url.as_deref())
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| "no base_url configured".to_string())?
+            .to_string();
+        if config.endpoints.is_empty() {
+            return Err("no endpoints configured".to_string());
+        }
+        let headers: BTreeMap<String, String> = config
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let timeout_ms = config
+            .timeout_ms
+            .or_else(|| config.timeout.map(|secs| secs.saturating_mul(1000)));
+        return Ok(nucage::UpstreamServerConfig::Rest(nucage::RestConfig {
+            base_url,
+            headers,
+            read_only: config.read_only.unwrap_or(true),
+            allow_methods: config.allow_methods.clone(),
+            allow_private_net: config.allow_private_net,
+            timeout_ms,
+            max_concurrency: config.max_concurrency,
+            max_retries: config.max_retries,
+            cache_ttl_secs: config.cache_ttl_secs.or(default_cache_ttl_secs),
+            endpoints: config.endpoints.clone(),
+        }));
+    }
 
     if inferred_http
         || matches!(
@@ -594,7 +913,7 @@ fn to_nucage_server(config: &McpServerConfig) -> Result<nucage::UpstreamServerCo
         && kind != "stdio"
     {
         return Err(format!(
-            "transport '{}' is not supported (stdio or http only)",
+            "transport '{}' is not supported (stdio, http, openapi, or rest)",
             kind
         ));
     }
@@ -617,7 +936,7 @@ fn to_nucage_server(config: &McpServerConfig) -> Result<nucage::UpstreamServerCo
     })
 }
 
-fn load_configs(project_root: &Path, trust_project: bool) -> Vec<(String, McpServerConfig)> {
+fn load_mcp_configs(project_root: &Path, trust_project: bool) -> LoadedMcpConfigs {
     let mut files: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         files.push(
@@ -632,7 +951,12 @@ fn load_configs(project_root: &Path, trust_project: bool) -> Vec<(String, McpSer
         files.push(project_root.join(".termx").join("mcp.json"));
     }
 
-    let mut merged: HashMap<String, McpServerConfig> = HashMap::new();
+    let mut merged_servers: HashMap<String, McpServerConfig> = HashMap::new();
+    let mut allow_hosts: Vec<String> = Vec::new();
+    let mut presets: Vec<String> = Vec::new();
+    let mut cache_ttl_secs: Option<u64> = None;
+    let mut allow_private_net = false;
+
     for path in files {
         let Ok(data) = std::fs::read_to_string(&path) else {
             continue;
@@ -645,12 +969,29 @@ fn load_configs(project_root: &Path, trust_project: bool) -> Vec<(String, McpSer
             }
         };
         for (name, config) in file.servers {
-            merged.insert(name, config);
+            merged_servers.insert(name, config);
         }
+        allow_hosts = merge_unique_ci(&allow_hosts, &file.allow_hosts);
+        presets = merge_unique_ci(&presets, &file.presets);
+        if file.cache_ttl_secs.is_some() {
+            cache_ttl_secs = file.cache_ttl_secs;
+        }
+        allow_private_net |= file.allow_private_net;
     }
-    let mut entries: Vec<(String, McpServerConfig)> = merged.into_iter().collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
+    let mut servers: Vec<(String, McpServerConfig)> = merged_servers.into_iter().collect();
+    servers.sort_by(|a, b| a.0.cmp(&b.0));
+    LoadedMcpConfigs {
+        servers,
+        allow_hosts,
+        presets,
+        cache_ttl_secs,
+        allow_private_net,
+    }
+}
+
+#[cfg(test)]
+fn load_configs(project_root: &Path, trust_project: bool) -> Vec<(String, McpServerConfig)> {
+    load_mcp_configs(project_root, trust_project).servers
 }
 
 fn tool_name(server: &str, tool: &str) -> String {
@@ -699,5 +1040,166 @@ mod tests {
         let a = configs.iter().find(|(name, _)| name == "a").unwrap();
         assert_eq!(a.1.command, "echo");
         assert_eq!(a.1.args, vec!["hi"]);
+    }
+
+    #[test]
+    fn parses_openapi_rest_and_top_level_options() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{
+                "allowHosts": ["api.openalex.org", "api.github.com"],
+                "presets": ["hn", "crates"],
+                "cacheTtlSecs": 120,
+                "mcpServers": {
+                    "pet": {
+                        "type": "openapi",
+                        "spec": "petstore.yaml",
+                        "baseUrl": "https://pet.example/v1",
+                        "readOnly": false,
+                        "allowMethods": ["GET", "POST"],
+                        "includeTags": ["pets"],
+                        "includePaths": ["/pets/*"],
+                        "allowPrivateNet": true,
+                        "timeoutMs": 5000,
+                        "maxConcurrency": 4,
+                        "maxRetries": 2,
+                        "cacheTtlSecs": 60
+                    },
+                    "inferred_oa": {
+                        "spec": "spec.json"
+                    },
+                    "hn_rest": {
+                        "type": "rest",
+                        "baseUrl": "https://hn.algolia.com/api/v1",
+                        "endpoints": {
+                            "search": "GET /search?query&hitsPerPage:int"
+                        }
+                    },
+                    "inferred_rest": {
+                        "base_url": "https://api.example.com",
+                        "endpoints": {
+                            "items": "GET /items"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_mcp_configs(dir.path(), true);
+        assert_eq!(
+            loaded.allow_hosts,
+            vec!["api.openalex.org", "api.github.com"]
+        );
+        assert_eq!(loaded.presets, vec!["hn", "crates"]);
+        assert_eq!(loaded.cache_ttl_secs, Some(120));
+
+        let by_name: HashMap<String, McpServerConfig> = loaded.servers.into_iter().collect();
+
+        match to_nucage_server(&by_name["pet"], loaded.cache_ttl_secs).unwrap() {
+            nucage::UpstreamServerConfig::OpenApi(cfg) => {
+                assert_eq!(cfg.spec, "petstore.yaml");
+                assert_eq!(cfg.base_url.as_deref(), Some("https://pet.example/v1"));
+                assert!(!cfg.read_only);
+                assert_eq!(cfg.allow_methods, vec!["GET", "POST"]);
+                assert_eq!(cfg.include_tags, vec!["pets"]);
+                assert_eq!(cfg.include_paths, vec!["/pets/*"]);
+                assert!(cfg.allow_private_net);
+                assert_eq!(cfg.timeout_ms, Some(5000));
+                assert_eq!(cfg.max_concurrency, Some(4));
+                assert_eq!(cfg.max_retries, Some(2));
+                assert_eq!(cfg.cache_ttl_secs, Some(60));
+            }
+            other => panic!("expected OpenApi, got {:?}", other),
+        }
+
+        match to_nucage_server(&by_name["inferred_oa"], loaded.cache_ttl_secs).unwrap() {
+            nucage::UpstreamServerConfig::OpenApi(cfg) => {
+                assert_eq!(cfg.spec, "spec.json");
+                assert!(cfg.read_only);
+                assert_eq!(cfg.cache_ttl_secs, Some(120));
+            }
+            other => panic!("expected inferred OpenApi, got {:?}", other),
+        }
+
+        match to_nucage_server(&by_name["hn_rest"], loaded.cache_ttl_secs).unwrap() {
+            nucage::UpstreamServerConfig::Rest(cfg) => {
+                assert_eq!(cfg.base_url, "https://hn.algolia.com/api/v1");
+                assert!(cfg.read_only);
+                assert_eq!(
+                    cfg.endpoints.get("search").map(String::as_str),
+                    Some("GET /search?query&hitsPerPage:int")
+                );
+                assert_eq!(cfg.cache_ttl_secs, Some(120));
+            }
+            other => panic!("expected Rest, got {:?}", other),
+        }
+
+        match to_nucage_server(&by_name["inferred_rest"], None).unwrap() {
+            nucage::UpstreamServerConfig::Rest(cfg) => {
+                assert_eq!(cfg.base_url, "https://api.example.com");
+                assert_eq!(cfg.endpoints.len(), 1);
+                assert_eq!(cfg.cache_ttl_secs, None);
+            }
+            other => panic!("expected inferred Rest, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn formats_exec_audit_telemetry() {
+        let empty = nucage::ExecAudit::default();
+        assert_eq!(format_exec_audit(&empty), None);
+
+        let big = nucage::ExecAudit {
+            upstream_calls: 14,
+            hosts: vec!["api.openalex.org".into()],
+            response_bytes: 5_033_165, // ~4.8 MB
+            output_bytes: 5_120,       // 5.0 KB
+            elapsed_ms: 3752,
+            truncated: false,
+            cache_hits: 0,
+            cpu_time_us: 0,
+            session_keys: 0,
+            os_sandbox: None,
+        };
+        assert_eq!(
+            format_exec_audit(&big).as_deref(),
+            Some("nucage: 14 calls · 4.8 MB → 5.0 KB (99.9% saved) · 3752ms")
+        );
+
+        let cached = nucage::ExecAudit {
+            upstream_calls: 1,
+            hosts: vec!["api.github.com".into()],
+            response_bytes: 2048,
+            output_bytes: 256,
+            elapsed_ms: 12,
+            truncated: false,
+            cache_hits: 3,
+            cpu_time_us: 0,
+            session_keys: 2,
+            os_sandbox: None,
+        };
+        assert_eq!(
+            format_exec_audit(&cached).as_deref(),
+            Some("nucage: 1 call · 2.0 KB → 256 B (87.5% saved) · 12ms · 3 cached · 2 cached keys")
+        );
+
+        let session_only = nucage::ExecAudit {
+            upstream_calls: 0,
+            hosts: vec![],
+            response_bytes: 0,
+            output_bytes: 128,
+            elapsed_ms: 2,
+            truncated: false,
+            cache_hits: 0,
+            cpu_time_us: 0,
+            session_keys: 1,
+            os_sandbox: None,
+        };
+        assert_eq!(
+            format_exec_audit(&session_only).as_deref(),
+            Some("nucage: 0 calls · 2ms · 1 cached key")
+        );
     }
 }
