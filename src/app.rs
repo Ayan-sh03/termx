@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use crate::agent::{Agent, AgentEvent, AgentOptions, EventSink, LlmClientTrait, n
 use crate::cancel::Cancellation;
 use crate::cli::{Action, Cli, OutputFormat};
 use crate::config::{self, Config, LoadedConfig};
-use crate::line_editor::{LineEditor, ReadOutcome};
+use crate::line_editor::{CommandItem, LineEditor, ReadOutcome};
 use crate::mcp::{CodeModeOptions, McpManager};
 use crate::permissions::{PermissionMode, Permissions};
 use crate::session::{Session, SessionStore};
@@ -23,41 +24,45 @@ use crate::ui;
 
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const KNOWN_ROLES: &[&str] = &["explore", "plan", "oracle", "compact", "fast"];
-const BUILTIN_COMMANDS: &[&str] = &[
-    "/help",
-    "/status",
-    "/clear",
-    "/cls",
-    "/new",
-    "/model",
-    "/models",
-    "/sessions",
-    "/resume",
-    "/compact",
-    "/init",
-    "/export",
-    "/undo",
-    "/redo",
-    "/diff",
-    "/plan",
-    "/yolo",
-    "/permissions",
-    "/tools",
-    "/agents",
-    "/fork",
-    "/mcp",
-    "/nucage",
-    "/lsp",
-    "/worktree",
-    "/todos",
-    "/cost",
-    "/title",
-    "/save",
-    "/skills",
-    "/commands",
-    "/config",
-    "/memory",
-    "/exit",
+const BUILTIN_COMMANDS: &[(&str, &str)] = &[
+    ("/help", "show all commands"),
+    ("/status", "show session status"),
+    ("/clear", "start a fresh session"),
+    ("/cls", "clear screen"),
+    ("/new", "start a new session"),
+    ("/providers", "list or switch provider"),
+    ("/provider", "switch active provider"),
+    ("/model", "switch model or profile"),
+    ("/models", "list provider models"),
+    ("/sessions", "list saved sessions"),
+    ("/resume", "resume a saved session"),
+    ("/compact", "summarise older context"),
+    ("/init", "generate AGENTS.md"),
+    ("/export", "export session to markdown"),
+    ("/undo", "revert last file edits"),
+    ("/redo", "re-apply undone edits"),
+    ("/diff", "show git diff"),
+    ("/plan", "toggle read-only plan mode"),
+    ("/yolo", "toggle auto-approve"),
+    ("/permissions", "view or set permission mode"),
+    ("/tools", "list available tools"),
+    ("/agents", "list subagents"),
+    ("/fork", "branch current session"),
+    ("/mcp", "show MCP & nucage status"),
+    ("/nucage", "show nucage & $cache stats"),
+    ("/lsp", "show LSP server status"),
+    ("/worktree", "list git worktrees"),
+    ("/todos", "show task checklist"),
+    ("/cost", "show token & cache usage"),
+    ("/collapse", "toggle collapsed tool output"),
+    ("/expand", "show full last tool output"),
+    ("/title", "set session title"),
+    ("/save", "save current session"),
+    ("/skills", "list project skills"),
+    ("/commands", "list custom commands"),
+    ("/config", "show active config"),
+    ("/memory", "show loaded instruction files"),
+    ("/exit", "quit termx"),
 ];
 
 pub struct App {
@@ -81,6 +86,8 @@ pub struct App {
     active_provider: Option<String>,
     active_profile: Option<String>,
     context_window: Option<u64>,
+    collapse_tools: Arc<AtomicBool>,
+    last_tool_output: Arc<Mutex<Option<(String, String)>>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -130,20 +137,43 @@ impl App {
             .as_deref()
             .or_else(|| profile.and_then(|p| p.provider.as_deref()))
             .or(config.provider.as_deref());
-        let auto_opencode = explicit_provider.is_none()
-            && env_key("OPENCODE_API_KEY").is_some()
+        let use_opencode_auth =
+            cli.use_opencode_auth || config.auth_source.as_deref() != Some("none");
+        let auth_store = crate::providers::AuthStore::load();
+        let can_auto_select = explicit_provider.is_none()
             && env_key("OPENAI_API_KEY").is_none()
-            && env_key("ANTHROPIC_API_KEY").is_none();
-        let provider_name = explicit_provider.or(if auto_opencode {
-            Some("opencode-go")
+            && env_key("ANTHROPIC_API_KEY").is_none()
+            && env_key("OPENAI_BASE_URL").is_none()
+            && env_key("ANTHROPIC_BASE_URL").is_none()
+            && config.base_url.is_none()
+            && profile.and_then(|p| p.base_url.as_ref()).is_none();
+        let auto_provider: Option<String> = if can_auto_select {
+            if env_key("OPENCODE_API_KEY").is_some()
+                || env_key("OPENCODE_ZEN_API_KEY").is_some()
+                || auth_store.token("opencode-go").is_some()
+            {
+                Some("opencode-go".to_string())
+            } else if let Some((id, _)) = auth_store
+                .providers()
+                .into_iter()
+                .find(|(id, _)| crate::providers::resolve_preset(id).is_some())
+            {
+                Some(id)
+            } else if use_opencode_auth
+                && crate::providers::read_opencode_cli_token("opencode-go").is_some()
+            {
+                Some("opencode-go".to_string())
+            } else {
+                None
+            }
         } else {
             None
-        });
-        let preset = provider_name.and_then(crate::providers::resolve_preset);
-        let active_provider = preset
-            .as_ref()
-            .map(|p| p.id.to_string())
-            .or_else(|| provider_name.map(String::from));
+        };
+        let provider_name: Option<String> = explicit_provider.map(String::from).or(auto_provider);
+        let preset = provider_name
+            .as_deref()
+            .and_then(crate::providers::resolve_preset);
+        let active_provider = preset.as_ref().map(|p| p.id.to_string()).or(provider_name);
         let preset_base_url = preset.as_ref().map(|p| {
             if p.id == "opencode-go" {
                 crate::providers::opencode_go_base_url()
@@ -190,13 +220,11 @@ impl App {
             .and_then(|p| p.api_key_env.as_deref())
             .and_then(env_key)
             .or_else(|| profile.and_then(|p| p.api_key.clone()));
-        let use_opencode_auth =
-            cli.use_opencode_auth || config.auth_source.as_deref() == Some("opencode");
         let preset_api_key = preset.as_ref().and_then(|p| {
             p.env_keys
                 .iter()
                 .find_map(|key| env_key(key))
-                .or_else(|| crate::providers::AuthStore::load().token(p.id))
+                .or_else(|| auth_store.token(p.id))
                 .or_else(|| {
                     if use_opencode_auth {
                         crate::providers::read_opencode_cli_token(p.id)
@@ -419,7 +447,7 @@ impl App {
         for name in config.profiles.keys() {
             match config.build_client_for_profile(name) {
                 Ok(client) => {
-                    role_llms.insert(name.clone(), Arc::new(client));
+                    role_llms.insert(name.clone(), Arc::new(client.with_session_id(&session.id)));
                 }
                 Err(err) => {
                     if cli.verbose {
@@ -471,7 +499,8 @@ impl App {
         .with_max_output_tokens(max_output_tokens)
         .with_reasoning_effort(reasoning_effort.clone())
         .with_thinking_budget(thinking_budget_tokens)
-        .with_prompt_cache(prompt_cache);
+        .with_prompt_cache(prompt_cache)
+        .with_session_id(&session.id);
 
         if interactive && !mcp_manager.errors.is_empty() {
             ui::warn(format!(
@@ -487,11 +516,25 @@ impl App {
 
         let snapshots = Arc::new(Mutex::new(SnapshotStore::new(&session.id)));
         let cancel = Arc::new(Cancellation::new());
+        let collapse_tools = Arc::new(AtomicBool::new(
+            cli.collapse_tools || config.ui.collapse_tools.unwrap_or(false),
+        ));
+        let last_tool_output: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let sink = if interactive {
-            console_sink()
+            console_sink_with(
+                false,
+                cli.verbose,
+                collapse_tools.clone(),
+                last_tool_output.clone(),
+            )
         } else {
             match cli.output_format {
-                OutputFormat::Text => headless_sink(),
+                OutputFormat::Text => console_sink_with(
+                    true,
+                    cli.verbose,
+                    collapse_tools.clone(),
+                    last_tool_output.clone(),
+                ),
                 OutputFormat::Json => noop_sink(),
                 OutputFormat::StreamJson => stream_json_sink(),
             }
@@ -547,6 +590,8 @@ impl App {
             active_provider,
             active_profile,
             context_window,
+            collapse_tools,
+            last_tool_output,
         })
     }
 
@@ -606,26 +651,39 @@ impl App {
             } else {
                 self.agent.options().permissions.mode.as_str().to_string()
             };
+            let model_label = self
+                .session
+                .model
+                .clone()
+                .unwrap_or_else(|| "default".into());
+            let model_display = match &self.active_provider {
+                Some(provider) => format!("{} ({})", model_label, provider),
+                None => model_label,
+            };
             ui::banner(
-                &self
-                    .session
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| "default".into()),
+                &model_display,
                 &self.session.id,
                 &self.loaded.project_root.display().to_string(),
                 &mode,
             );
         }
 
-        let mut editor = Some(LineEditor::new(
+        let initial_commands = self.completion_commands();
+        let mut last_command_names: Vec<String> =
+            initial_commands.iter().map(|c| c.name.clone()).collect();
+        let mut editor = Some(LineEditor::with_command_items(
             Some(history_path()),
-            self.completion_commands(),
+            initial_commands,
         ));
         loop {
             let prompt = format!("{} ", ui::cyan("You ›"));
+            let commands = self.completion_commands();
+            let command_names: Vec<String> = commands.iter().map(|c| c.name.clone()).collect();
             let mut ed = editor.take().expect("line editor missing");
-            ed.set_commands(self.completion_commands());
+            if command_names != last_command_names {
+                last_command_names = command_names;
+                ed.set_command_items(commands);
+            }
             let (ed, read_result) = tokio::task::spawn_blocking(move || {
                 let res = ed.read_line(&prompt);
                 (ed, res)
@@ -636,11 +694,7 @@ impl App {
 
             let line = match read_result? {
                 ReadOutcome::Line(line) => line,
-                ReadOutcome::Interrupted => {
-                    println!("{}", ui::dim("Use /exit to quit."));
-                    continue;
-                }
-                ReadOutcome::Eof => break,
+                ReadOutcome::Interrupted | ReadOutcome::Eof => break,
             };
 
             let input = line.trim();
@@ -776,13 +830,22 @@ impl App {
         (result, images)
     }
 
-    fn completion_commands(&self) -> Vec<String> {
-        let mut commands: Vec<String> = BUILTIN_COMMANDS.iter().map(|s| (*s).to_string()).collect();
+    fn completion_commands(&self) -> Vec<CommandItem> {
+        let mut commands: Vec<CommandItem> = BUILTIN_COMMANDS
+            .iter()
+            .map(|(name, description)| CommandItem {
+                name: (*name).to_string(),
+                description: (*description).to_string(),
+            })
+            .collect();
         for name in self.custom_commands() {
-            commands.push(format!("/{}", name));
+            commands.push(CommandItem {
+                name: format!("/{}", name),
+                description: "custom command".to_string(),
+            });
         }
-        commands.sort();
-        commands.dedup();
+        commands.sort_by(|a, b| a.name.cmp(&b.name));
+        commands.dedup_by(|a, b| a.name == b.name);
         commands
     }
 
@@ -812,6 +875,7 @@ impl App {
         if let Some(model) = self.session.model.clone() {
             self.agent.llm().set_model(&model);
         }
+        self.agent.llm().set_session_id(&self.session.id);
         if !self.ephemeral
             && let Some(mcp) = &self.mcp
             && let Ok(manager) = mcp.lock()
@@ -878,10 +942,17 @@ impl App {
                         .collect();
                     let env_note = if !preset.requires_key {
                         ui::dim("no key required")
-                    } else if set_env.is_empty() {
-                        ui::dim("no env key set")
-                    } else {
+                    } else if !set_env.is_empty() {
                         ui::green(format!("env: {}", set_env.join(", ")))
+                    } else if store.token(preset.id).is_some() {
+                        ui::green("stored credential")
+                    } else if matches!(preset.id, "opencode-go" | "opencode-zen")
+                        && self.config.auth_source.as_deref() != Some("none")
+                        && crate::providers::read_opencode_cli_token(preset.id).is_some()
+                    {
+                        ui::green("opencode oauth (opencode.db)")
+                    } else {
+                        ui::dim("not configured")
                     };
                     let url = if preset.id == "opencode-go" {
                         crate::providers::opencode_go_base_url()
@@ -937,6 +1008,29 @@ impl App {
                         ui::bold(target),
                         crate::providers::AuthStore::default_path().display()
                     );
+                } else if matches!(
+                    target.to_ascii_lowercase().as_str(),
+                    "opencode-go" | "opencode-zen" | "opencode" | "go" | "zen"
+                ) && let Some(opencode_bin) = find_opencode_binary()
+                {
+                    println!(
+                        "{} launching OpenCode OAuth login via {}...",
+                        ui::cyan("auth:"),
+                        opencode_bin.display()
+                    );
+                    let status = std::process::Command::new(&opencode_bin)
+                        .args(["auth", "login"])
+                        .status()
+                        .with_context(|| format!("failed to run {}", opencode_bin.display()))?;
+                    if !status.success() {
+                        return Ok(status.code().unwrap_or(1));
+                    }
+                    if crate::providers::read_opencode_cli_token(target).is_some() {
+                        println!(
+                            "{} OpenCode OAuth session is active (termx will use it automatically)",
+                            ui::green("ok:")
+                        );
+                    }
                 } else {
                     print!("Enter API key/token for {}: ", ui::bold(target));
                     io::stdout().flush().ok();
@@ -995,6 +1089,8 @@ impl App {
                 println!("  Tab               complete /command and @file paths");
                 println!("  @image.png        attach images (.png/.jpg/.jpeg/.webp/.gif, <=10MB)");
                 println!("  \\ or Alt+Enter    multiline input");
+                println!("  /providers        list built-in providers and auth status");
+                println!("  /provider <name>  switch active provider");
                 println!("  /model <profile>  switch active profile and provider settings");
                 println!("{}", ui::bold("Tools"));
                 for name in self.agent.tools().tool_names() {
@@ -1009,6 +1105,13 @@ impl App {
             }
             "cls" | "screen" => ui::clear_screen(),
             "status" => self.print_status(),
+            "providers" | "provider" => {
+                if args.is_empty() {
+                    self.print_providers();
+                } else {
+                    self.switch_provider(args)?;
+                }
+            }
             "model" => {
                 if args.is_empty() {
                     println!("model: {}", ui::bold(self.agent.llm().model()));
@@ -1043,7 +1146,10 @@ impl App {
                         }
                     }
                 } else if self.config.profiles.contains_key(args) {
-                    let client = self.config.build_client_for_profile(args)?;
+                    let client = self
+                        .config
+                        .build_client_for_profile(args)?
+                        .with_session_id(&self.session.id);
                     let model_name = client.model();
                     let shared: Arc<dyn LlmClientTrait + Send + Sync> = Arc::new(client);
                     self.agent.set_llm(shared);
@@ -1313,6 +1419,36 @@ impl App {
                     println!("{}", ui::yellow("plan mode on (read-only)"));
                 } else {
                     println!("{}", ui::green("plan mode off (build mode)"));
+                }
+            }
+            "collapse" => {
+                let on = match args {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    "" => !self.collapse_tools.load(Ordering::Relaxed),
+                    _ => {
+                        ui::warn("usage: /collapse [on|off]");
+                        return Ok(Flow::Continue);
+                    }
+                };
+                self.collapse_tools.store(on, Ordering::Relaxed);
+                if on {
+                    println!(
+                        "{}",
+                        ui::green("collapsed tool output on (use /expand for full last output)")
+                    );
+                } else {
+                    println!("{}", ui::green("collapsed tool output off"));
+                }
+            }
+            "expand" | "last" => {
+                let saved = self.last_tool_output.lock().ok().and_then(|g| g.clone());
+                match saved {
+                    Some((name, output)) => {
+                        println!("{} {}", ui::cyan("▌"), ui::bold(name));
+                        println!("{}", output);
+                    }
+                    None => println!("{}", ui::dim("no tool output recorded yet")),
                 }
             }
             "yolo" => {
@@ -1728,6 +1864,148 @@ impl App {
         lines
     }
 
+    fn print_providers(&self) {
+        let store = crate::providers::AuthStore::load();
+        let use_opencode_auth =
+            self.cli.use_opencode_auth || self.config.auth_source.as_deref() != Some("none");
+        println!("{}", ui::bold("providers"));
+        for preset in crate::providers::list_presets() {
+            let marker = if self.active_provider.as_deref() == Some(preset.id) {
+                ui::green("* ")
+            } else {
+                "  ".to_string()
+            };
+            let url = if preset.id == "opencode-go" {
+                crate::providers::opencode_go_base_url()
+            } else {
+                preset.base_url.to_string()
+            };
+            let set_env: Vec<&str> = preset
+                .env_keys
+                .iter()
+                .copied()
+                .filter(|k| std::env::var(k).ok().is_some_and(|v| !v.is_empty()))
+                .collect();
+            let status = if !preset.requires_key {
+                ui::dim("no key required")
+            } else if !set_env.is_empty() {
+                ui::green(format!("env: {}", set_env.join(", ")))
+            } else if let Some(cred) = store.get(preset.id) {
+                let kind = match cred {
+                    crate::providers::StoredCredential::OAuth { .. } => "stored oauth",
+                    crate::providers::StoredCredential::ApiKey { .. } => "stored key",
+                };
+                if store.is_expired(preset.id) {
+                    ui::yellow(format!("{} (expired)", kind))
+                } else {
+                    ui::green(kind)
+                }
+            } else if use_opencode_auth
+                && crate::providers::read_opencode_cli_token(preset.id).is_some()
+            {
+                ui::green("opencode cli auth")
+            } else {
+                ui::dim("not configured")
+            };
+            println!(
+                "{}{:<16} {:<38} {}",
+                marker,
+                preset.id,
+                ui::dim(url),
+                status
+            );
+        }
+        println!(
+            "{}",
+            ui::dim("use /provider <name> to switch, or `termx auth login <name>` to save a key")
+        );
+    }
+
+    fn switch_provider(&mut self, args: &str) -> Result<()> {
+        let Some(preset) = crate::providers::resolve_preset(args) else {
+            let valid: Vec<&str> = crate::providers::list_presets()
+                .into_iter()
+                .map(|p| p.id)
+                .collect();
+            ui::warn(format!(
+                "unknown provider '{}' (valid: {})",
+                args,
+                valid.join(", ")
+            ));
+            return Ok(());
+        };
+        let base_url = if preset.id == "opencode-go" {
+            crate::providers::opencode_go_base_url()
+        } else {
+            preset.base_url.to_string()
+        };
+        let api = preset.api;
+        let model = preset.default_model.to_string();
+        let env_key = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let use_opencode_auth =
+            self.cli.use_opencode_auth || self.config.auth_source.as_deref() != Some("none");
+        let api_key = preset
+            .env_keys
+            .iter()
+            .find_map(|key| env_key(key))
+            .or_else(|| crate::providers::AuthStore::load().token(preset.id))
+            .or_else(|| {
+                if use_opencode_auth {
+                    crate::providers::read_opencode_cli_token(preset.id)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let reasoning_effort = self
+            .cli
+            .reasoning
+            .clone()
+            .or_else(|| self.config.reasoning_effort.clone());
+        let thinking_budget_tokens = if self.cli.reasoning.is_some() {
+            None
+        } else {
+            self.config.thinking_budget_tokens
+        };
+        let prompt_cache = !self.cli.no_cache && self.config.prompt_cache();
+        let client = crate::llm_client::LlmClient::with_options(
+            base_url.clone(),
+            api_key.clone(),
+            model.clone(),
+            self.config.request_timeout_secs.unwrap_or(120),
+            self.config.max_retries.unwrap_or(3),
+            self.config.temperature,
+        )?
+        .with_api(api)
+        .with_max_output_tokens(self.config.max_output_tokens.unwrap_or(8192))
+        .with_reasoning_effort(reasoning_effort)
+        .with_thinking_budget(thinking_budget_tokens)
+        .with_prompt_cache(prompt_cache)
+        .with_session_id(&self.session.id);
+        let shared: Arc<dyn LlmClientTrait + Send + Sync> = Arc::new(client);
+        self.agent.set_llm(shared);
+        self.base_url = base_url;
+        self.api_key = api_key.clone();
+        self.active_provider = Some(preset.id.to_string());
+        self.active_profile = None;
+        self.session.set_model(Some(&model));
+        self.save_session();
+        println!(
+            "provider: {} (model: {})",
+            ui::bold(preset.id),
+            ui::bold(&model)
+        );
+        if preset.requires_key && api_key.is_empty() {
+            ui::warn(format!(
+                "no API key configured for '{}'; run `termx auth login {}` or set {}",
+                preset.id,
+                preset.id,
+                preset.env_keys.join("/")
+            ));
+        }
+        Ok(())
+    }
+
     fn print_status(&self) {
         let usage = self.agent.llm().usage();
         println!("{} {}", ui::dim("session"), self.session.id);
@@ -1966,140 +2244,185 @@ impl App {
 
 // ----------------------------------- sinks -----------------------------------
 
+#[cfg(test)]
 pub fn console_sink() -> EventSink {
-    console_sink_with(false)
+    console_sink_with(
+        false,
+        false,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(None)),
+    )
 }
 
 /// Headless text output: assistant text on stdout, tool chatter on stderr.
+#[cfg(test)]
 pub fn headless_sink() -> EventSink {
-    console_sink_with(true)
+    console_sink_with(
+        true,
+        false,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(None)),
+    )
 }
 
-fn console_sink_with(tool_stderr: bool) -> EventSink {
-    Arc::new(move |event: AgentEvent| match event {
-        AgentEvent::TextDelta(text) => {
-            print!("{}", text);
-            io::stdout().flush().ok();
-        }
-        AgentEvent::Reasoning(text) => {
-            let preview = ui::preview_lines(text.trim(), 4);
-            if !preview.is_empty() {
-                let formatted = ui::format_reasoning_delta(&preview);
-                if tool_stderr {
-                    eprintln!("{}", formatted);
-                } else {
-                    println!("{}", formatted);
-                }
-            }
-        }
-        AgentEvent::Assistant {
-            content,
-            streamed,
-            tool_calls,
-        } => {
-            if !streamed
-                && let Some(content) = &content
-                && !content.trim().is_empty()
-            {
-                print!("{}", content);
-            }
-            if streamed
-                || content
-                    .as_deref()
-                    .map(|c| !c.trim().is_empty())
-                    .unwrap_or(false)
-                || tool_calls > 0
-            {
-                println!();
-            }
-        }
-        AgentEvent::ToolStart { name, args } => {
-            let summary = ui::args_summary(&name, &args);
-            let line = ui::format_tool_start(&name, &summary);
-            if tool_stderr {
-                eprintln!("{}", line);
-            } else {
-                println!("{}", line);
-                if name == "edit_file"
-                    && let (Some(old), Some(new)) = (
-                        args.get("old_str").and_then(|v| v.as_str()),
-                        args.get("new_str").and_then(|v| v.as_str()),
-                    )
-                {
-                    crate::utils::display_diff_side_by_side(old, new);
-                }
-            }
-        }
-        AgentEvent::ToolEnd {
-            name,
-            output,
-            is_error,
-            duration_ms,
-            telemetry,
-        } => {
-            let mut text = String::new();
-            if let Some(badge) = &telemetry {
-                text.push_str(&ui::format_tool_telemetry(badge));
-                text.push('\n');
-            } else if duration_ms > 1500 {
-                text.push_str(&ui::dim(format!(
-                    "  ({:.1}s)\n",
-                    duration_ms as f64 / 1000.0
-                )));
-            }
-            let _ = name;
-            text.push_str(&ui::format_tool_end(&output, is_error));
-            if text.trim().is_empty() {
-                return;
-            }
-            if tool_stderr {
-                eprintln!("{}", text);
-            } else {
-                println!("{}", text);
-            }
-        }
-        AgentEvent::ToolOutput { name: _, chunk } => {
-            let formatted = ui::format_stream_chunk(&chunk);
-            if formatted.is_empty() {
-                return;
-            }
-            if tool_stderr {
-                eprint!("{}", formatted);
-                io::stderr().flush().ok();
-            } else {
-                print!("{}", formatted);
+fn console_sink_with(
+    tool_stderr: bool,
+    show_reasoning: bool,
+    collapse_tools: Arc<AtomicBool>,
+    last_tool_output: Arc<Mutex<Option<(String, String)>>>,
+) -> EventSink {
+    Arc::new(move |event: AgentEvent| {
+        let collapsed = collapse_tools.load(Ordering::Relaxed);
+        match event {
+            AgentEvent::TextDelta(text) => {
+                print!("{}", text);
                 io::stdout().flush().ok();
             }
-        }
-        AgentEvent::SubagentEvent { label, detail } => {
-            let line = ui::format_subagent_event(&label, &detail);
-            if tool_stderr {
-                eprintln!("{}", line);
-            } else {
-                println!("{}", line);
+            AgentEvent::Reasoning(text) => {
+                if !show_reasoning {
+                    return;
+                }
+                let preview = ui::preview_lines(text.trim(), 4);
+                if !preview.is_empty() {
+                    let formatted = ui::format_reasoning_delta(&preview);
+                    if tool_stderr {
+                        eprintln!("\n{}", formatted);
+                    } else {
+                        println!("\n{}", formatted);
+                    }
+                }
             }
-        }
-        AgentEvent::Info(message) => {
-            if tool_stderr {
-                eprintln!("{}", ui::dim(message));
-            } else {
-                ui::info(message);
+            AgentEvent::Assistant {
+                content,
+                streamed,
+                tool_calls,
+            } => {
+                if !streamed
+                    && let Some(content) = &content
+                    && !content.trim().is_empty()
+                {
+                    print!("{}", content);
+                }
+                if streamed
+                    || content
+                        .as_deref()
+                        .map(|c| !c.trim().is_empty())
+                        .unwrap_or(false)
+                    || tool_calls > 0
+                {
+                    println!();
+                }
             }
-        }
-        AgentEvent::Usage(_) => {}
-        AgentEvent::Compacted {
-            before_chars,
-            after_chars,
-            messages_removed,
-        } => {
-            let message = format!(
-                "compacted context: {} → {} chars ({} messages removed)",
-                before_chars, after_chars, messages_removed
-            );
-            if tool_stderr {
-                eprintln!("{}", ui::dim(message));
-            } else {
-                ui::info(message);
+            AgentEvent::ToolStart { name, args } => {
+                let summary = ui::args_summary(&name, &args);
+                let line = ui::format_tool_start(&name, &summary);
+                if tool_stderr {
+                    eprintln!("{}", line);
+                } else {
+                    println!("{}", line);
+                    if !collapsed
+                        && name == "edit_file"
+                        && let (Some(old), Some(new)) = (
+                            args.get("old_str").and_then(|v| v.as_str()),
+                            args.get("new_str").and_then(|v| v.as_str()),
+                        )
+                    {
+                        crate::utils::display_diff_side_by_side(old, new);
+                    }
+                }
+            }
+            AgentEvent::ToolEnd {
+                name,
+                output,
+                is_error,
+                duration_ms,
+                telemetry,
+            } => {
+                if let Ok(mut slot) = last_tool_output.lock() {
+                    *slot = Some((name.clone(), output.clone()));
+                }
+                if collapsed {
+                    let line = ui::format_tool_collapsed(
+                        &output,
+                        is_error,
+                        duration_ms,
+                        telemetry.as_deref(),
+                    );
+                    if !line.trim().is_empty() {
+                        if tool_stderr {
+                            eprintln!("{}", line);
+                        } else {
+                            println!("{}", line);
+                        }
+                    }
+                    return;
+                }
+                let mut text = String::new();
+                if let Some(badge) = &telemetry {
+                    text.push_str(&ui::format_tool_telemetry(badge));
+                    text.push('\n');
+                } else if duration_ms > 1500 {
+                    text.push_str(&ui::dim(format!(
+                        "  ({:.1}s)\n",
+                        duration_ms as f64 / 1000.0
+                    )));
+                }
+                text.push_str(&ui::format_tool_end(&output, is_error));
+                if text.trim().is_empty() {
+                    return;
+                }
+                if tool_stderr {
+                    eprintln!("{}", text);
+                } else {
+                    println!("{}", text);
+                }
+            }
+            AgentEvent::ToolOutput { name: _, chunk } => {
+                if collapsed {
+                    return;
+                }
+                let formatted = ui::format_stream_chunk(&chunk);
+                if formatted.is_empty() {
+                    return;
+                }
+                if tool_stderr {
+                    eprint!("{}", formatted);
+                    io::stderr().flush().ok();
+                } else {
+                    print!("{}", formatted);
+                    io::stdout().flush().ok();
+                }
+            }
+            AgentEvent::SubagentEvent { label, detail } => {
+                let line = ui::format_subagent_event(&label, &detail);
+                if tool_stderr {
+                    eprintln!("{}", line);
+                } else {
+                    println!("{}", line);
+                }
+            }
+            AgentEvent::Info(message) => {
+                if tool_stderr {
+                    eprintln!("{}", ui::dim(message));
+                } else {
+                    ui::info(message);
+                }
+            }
+            AgentEvent::Usage(_) => {}
+            AgentEvent::Compacted {
+                before_chars,
+                after_chars,
+                messages_removed,
+            } => {
+                let message = format!(
+                    "compacted context: {} → {} chars ({} messages removed)",
+                    before_chars, after_chars, messages_removed
+                );
+                if tool_stderr {
+                    eprintln!("{}", ui::dim(message));
+                } else {
+                    ui::info(message);
+                }
             }
         }
     })
@@ -2309,6 +2632,27 @@ pub fn print_sessions(store: &SessionStore, current: Option<&str>) {
             ui::dim(ui::truncate(&meta.cwd, 30))
         );
     }
+}
+
+fn find_opencode_binary() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("opencode");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = PathBuf::from(home)
+            .join(".opencode")
+            .join("bin")
+            .join("opencode");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

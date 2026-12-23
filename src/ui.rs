@@ -116,6 +116,39 @@ pub fn format_tool_end(output: &str, is_error: bool) -> String {
         .join("\n")
 }
 
+pub fn format_tool_collapsed(
+    output: &str,
+    is_error: bool,
+    duration_ms: u128,
+    telemetry: Option<&str>,
+) -> String {
+    if is_error {
+        return format_tool_end(output, true);
+    }
+    if let Some(badge) = telemetry {
+        return format!("  {} {}", green("✓"), cyan(badge));
+    }
+    let lines = output.lines().count();
+    let bytes = output.len();
+    let size = if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    };
+    let time = if duration_ms >= 1000 {
+        format!(" · {:.1}s", duration_ms as f64 / 1000.0)
+    } else if duration_ms > 0 {
+        format!(" · {}ms", duration_ms)
+    } else {
+        String::new()
+    };
+    format!(
+        "  {} {}",
+        green("✓"),
+        dim(format!("{} lines · {}{} (/expand)", lines, size, time))
+    )
+}
+
 /// Format a streaming reasoning/thinking delta in dim italic when color is enabled.
 pub fn format_reasoning_delta(text: &str) -> String {
     paint(text, "2;3")

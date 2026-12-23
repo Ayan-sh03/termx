@@ -1,16 +1,37 @@
 //! Pure Rust Unix raw-mode REPL line editor with history, multiline editing,
 //! bracketed paste, and `/` command + `@` path tab completion.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_HISTORY: usize = 500;
+const MAX_MENU_ROWS: usize = 8;
+const MAX_MENU_LINE_WIDTH: usize = 76;
+const MENU_NAME_WIDTH: usize = 16;
 const CONTINUATION_PROMPT: &str = "  ";
 const BRACKETED_PASTE_ENABLE: &str = "\x1b[?2004h";
 const BRACKETED_PASTE_DISABLE: &str = "\x1b[?2004l";
 const PASTE_START: &[u8] = b"200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+const PASTE_COLLAPSE_MIN_LINES: usize = 5;
+const PASTE_COLLAPSE_MIN_CHARS: usize = 400;
+const PASTE_SENTINEL_BASE: u32 = 0xE000;
+const PASTE_SENTINEL_MAX: u32 = 0xF8FF;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PasteChip {
+    content: String,
+    label: String, // e.g. "[+50 lines]" or "[+620 chars]"
+}
+
+/// Slash command entry shown in the inline autocomplete dropdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandItem {
+    pub name: String,
+    pub description: String,
+}
 
 /// Outcome of reading a line from the terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,19 +43,31 @@ pub enum ReadOutcome {
     Eof,
 }
 
-/// Interactive line editor with persistent history and tab completion.
+/// Interactive line editor with persistent history and live inline autocomplete.
 pub struct LineEditor {
     history_path: Option<PathBuf>,
     history: Vec<String>,
     history_idx: Option<usize>,
     draft: String,
-    commands: Vec<String>,
-    last_tab_snapshot: Option<String>,
+    commands: Vec<CommandItem>,
 }
 
 impl LineEditor {
     /// Create a new editor, loading deduplicated history from `history_path` if present.
+    #[cfg(test)]
     pub fn new(history_path: Option<PathBuf>, commands: Vec<String>) -> Self {
+        let items = commands
+            .into_iter()
+            .map(|name| CommandItem {
+                name,
+                description: String::new(),
+            })
+            .collect();
+        Self::with_command_items(history_path, items)
+    }
+
+    /// Create a new editor with slash command entries including descriptions.
+    pub fn with_command_items(history_path: Option<PathBuf>, commands: Vec<CommandItem>) -> Self {
         let history = history_path
             .as_deref()
             .map(load_history)
@@ -45,12 +78,11 @@ impl LineEditor {
             history_idx: None,
             draft: String::new(),
             commands,
-            last_tab_snapshot: None,
         }
     }
 
-    /// Replace the list of slash commands available for tab completion.
-    pub fn set_commands(&mut self, commands: Vec<String>) {
+    /// Replace the list of slash command items (with descriptions) available for autocomplete.
+    pub fn set_command_items(&mut self, commands: Vec<CommandItem>) {
         self.commands = commands;
     }
 
@@ -75,7 +107,6 @@ impl LineEditor {
     /// Read a line from stdin using raw mode on Unix TTYs, falling back to `BufRead::read_line`.
     pub fn read_line(&mut self, prompt: &str) -> io::Result<ReadOutcome> {
         self.reset_history_nav();
-        self.last_tab_snapshot = None;
 
         #[cfg(unix)]
         if io::stdin().is_terminal() && io::stdout().is_terminal() {
@@ -131,58 +162,85 @@ impl LineEditor {
         let mut stdout = io::stdout();
         let mut buf = EditBuffer::new();
         let mut state = RenderState::default();
+        let mut menu_state = MenuState::default();
+        let mut active_menu = self.compute_menu(&buf, &mut menu_state);
 
-        render_buffer(&mut stdout, prompt, &buf, &mut state)?;
+        render_buffer(&mut stdout, prompt, &buf, active_menu.as_ref(), &mut state)?;
 
         loop {
             let Some(key) = read_key(&mut stdin_lock)? else {
+                buf.move_end();
+                render_buffer(&mut stdout, prompt, &buf, None, &mut state)?;
                 write_crlf(&mut stdout)?;
                 return Ok(ReadOutcome::Eof);
             };
 
-            if key != Key::Tab {
-                self.last_tab_snapshot = None;
-            }
-
             match key {
                 Key::Char(ch) => {
                     buf.insert_char(ch);
+                    menu_state.dismissed = false;
                 }
                 Key::Paste(text) => {
-                    buf.insert_str(&text);
+                    buf.insert_paste(&text);
+                    menu_state.dismissed = false;
                 }
                 Key::AltEnter => {
                     buf.insert_char('\n');
+                    menu_state.dismissed = false;
                 }
                 Key::Enter => {
-                    if buf.take_trailing_continuation() {
-                        // Line ended with `\`: replaced with newline and continue editing.
-                    } else {
-                        // Move cursor to end before printing final newline.
-                        buf.move_end();
-                        render_buffer(&mut stdout, prompt, &buf, &mut state)?;
-                        write_crlf(&mut stdout)?;
-                        return Ok(ReadOutcome::Line(buf.text));
+                    if let Some(outcome) = self.handle_enter_key(
+                        &mut stdout,
+                        prompt,
+                        &mut buf,
+                        active_menu.as_ref(),
+                        &mut menu_state,
+                        &mut state,
+                    )? {
+                        return Ok(outcome);
+                    }
+                }
+                Key::Esc => {
+                    if active_menu.is_some() {
+                        menu_state.dismissed = true;
                     }
                 }
                 Key::Backspace => {
                     buf.backspace();
+                    menu_state.dismissed = false;
                 }
                 Key::Delete => {
                     buf.delete();
+                    menu_state.dismissed = false;
                 }
                 Key::CtrlD => {
                     if buf.is_empty() {
+                        render_buffer(&mut stdout, prompt, &buf, None, &mut state)?;
                         write_crlf(&mut stdout)?;
                         return Ok(ReadOutcome::Eof);
                     }
                     buf.delete();
+                    menu_state.dismissed = false;
                 }
                 Key::CtrlC => {
-                    buf.move_end();
-                    render_buffer(&mut stdout, prompt, &buf, &mut state)?;
-                    write_crlf(&mut stdout)?;
-                    return Ok(ReadOutcome::Interrupted);
+                    if !buf.is_empty() {
+                        buf.replace("");
+                        menu_state.dismissed = false;
+                        menu_state.selected = 0;
+                    } else {
+                        render_buffer(&mut stdout, prompt, &buf, None, &mut state)?;
+                        write_crlf(&mut stdout)?;
+                        return Ok(ReadOutcome::Interrupted);
+                    }
+                }
+                Key::CtrlZ => {
+                    render_buffer(&mut stdout, prompt, &buf, None, &mut state)?;
+                    drop(_guard);
+                    unsafe {
+                        libc::raise(libc::SIGTSTP);
+                    }
+                    // After `fg`, return to prompt loop cleanly with fresh raw mode.
+                    return Ok(ReadOutcome::Line(String::new()));
                 }
                 Key::Left => {
                     buf.move_left();
@@ -190,83 +248,193 @@ impl LineEditor {
                 Key::Right => {
                     buf.move_right();
                 }
+                Key::WordLeft => {
+                    buf.move_word_left();
+                }
+                Key::WordRight => {
+                    buf.move_word_right();
+                }
+                Key::DeleteNextWord => {
+                    buf.delete_next_word();
+                    menu_state.dismissed = false;
+                }
+                Key::Transpose => {
+                    buf.transpose_chars();
+                    menu_state.dismissed = false;
+                }
                 Key::Home => {
-                    buf.move_home();
+                    buf.move_line_home();
                 }
                 Key::End => {
-                    buf.move_end();
+                    buf.move_line_end();
                 }
                 Key::Up => {
-                    self.history_prev(&mut buf);
+                    if let Some(view) = active_menu.as_ref() {
+                        let total = view.items.len();
+                        menu_state.selected = (menu_state.selected + total - 1) % total;
+                    } else if !buf.move_up_line() && self.history_prev(&mut buf) {
+                        menu_state.dismissed = true;
+                    }
                 }
                 Key::Down => {
-                    self.history_next(&mut buf);
+                    if let Some(view) = active_menu.as_ref() {
+                        let total = view.items.len();
+                        menu_state.selected = (menu_state.selected + 1) % total;
+                    } else if !buf.move_down_line() && self.history_next(&mut buf) {
+                        menu_state.dismissed = true;
+                    }
+                }
+                Key::ShiftTab => {
+                    if let Some(view) = active_menu.as_ref() {
+                        let total = view.items.len();
+                        menu_state.selected = (menu_state.selected + total - 1) % total;
+                    }
                 }
                 Key::CtrlU => {
                     buf.clear_to_start();
+                    menu_state.dismissed = false;
                 }
                 Key::CtrlK => {
                     buf.clear_to_end();
+                    menu_state.dismissed = false;
                 }
                 Key::CtrlW => {
                     buf.delete_prev_word();
+                    menu_state.dismissed = false;
                 }
                 Key::CtrlL => {
                     stdout.write_all(b"\x1b[2J\x1b[H")?;
                     state = RenderState::default();
                 }
                 Key::Tab => {
-                    if let Some(candidates) = self.apply_tab_completion(&mut buf) {
-                        buf.move_end();
-                        render_buffer(&mut stdout, prompt, &buf, &mut state)?;
-                        write_crlf(&mut stdout)?;
-                        let listing = candidates.join("  ");
-                        stdout.write_all(listing.as_bytes())?;
-                        write_crlf(&mut stdout)?;
-                        state = RenderState::default();
-                    }
+                    self.handle_tab_key(&mut buf, active_menu.as_ref(), &mut menu_state);
                 }
                 Key::Unknown => {}
             }
 
-            render_buffer(&mut stdout, prompt, &buf, &mut state)?;
+            active_menu = self.compute_menu(&buf, &mut menu_state);
+            render_buffer(&mut stdout, prompt, &buf, active_menu.as_ref(), &mut state)?;
         }
     }
 
-    /// Attempt tab completion at the current cursor position.
-    /// Returns `Some(candidates)` when multiple candidates should be listed below the prompt.
+    #[cfg(unix)]
+    fn handle_enter_key(
+        &self,
+        stdout: &mut io::Stdout,
+        prompt: &str,
+        buf: &mut EditBuffer,
+        active_menu: Option<&MenuView>,
+        menu_state: &mut MenuState,
+        state: &mut RenderState,
+    ) -> io::Result<Option<ReadOutcome>> {
+        if let Some(view) = active_menu {
+            match view.kind {
+                MenuKind::Command => {
+                    if let Some(item) = view.items.get(view.selected)
+                        && item.value != view.token
+                    {
+                        buf.replace_char_range(view.token_start, view.token_end, &item.value);
+                    }
+                    buf.move_end();
+                    render_buffer(stdout, prompt, buf, None, state)?;
+                    write_crlf(stdout)?;
+                    return Ok(Some(ReadOutcome::Line(buf.expand_text())));
+                }
+                MenuKind::Path => {
+                    if let Some(item) = view.items.get(view.selected) {
+                        if item.value.ends_with('/') {
+                            accept_menu_item(buf, view);
+                            menu_state.dismissed = false;
+                            menu_state.selected = 0;
+                            return Ok(None);
+                        }
+                        if item.value != view.token {
+                            accept_menu_item(buf, view);
+                            menu_state.dismissed = true;
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        } else if buf.take_trailing_continuation() {
+            return Ok(None);
+        }
+
+        buf.move_end();
+        render_buffer(stdout, prompt, buf, None, state)?;
+        write_crlf(stdout)?;
+        Ok(Some(ReadOutcome::Line(buf.expand_text())))
+    }
+
+    #[cfg(unix)]
+    fn handle_tab_key(
+        &self,
+        buf: &mut EditBuffer,
+        active_menu: Option<&MenuView>,
+        menu_state: &mut MenuState,
+    ) {
+        if let Some(view) = active_menu {
+            accept_menu_into_state(buf, view, menu_state);
+        } else if menu_state.dismissed {
+            menu_state.dismissed = false;
+            if let Some(view) = self.compute_menu(buf, menu_state)
+                && view.items.len() == 1
+            {
+                accept_menu_into_state(buf, &view, menu_state);
+            }
+        }
+    }
+
     #[cfg_attr(not(unix), allow(dead_code))]
-    fn apply_tab_completion(&mut self, buf: &mut EditBuffer) -> Option<Vec<String>> {
+    fn compute_menu(&self, buf: &EditBuffer, menu_state: &mut MenuState) -> Option<MenuView> {
+        if menu_state.dismissed {
+            return None;
+        }
         let (start, end) = buf.current_word_range();
         let token = buf.slice_chars(start, end).to_string();
 
-        let result = if start == 0 && token.starts_with('/') {
-            complete_command(&token, &self.commands)
+        if token.chars().any(|ch| buf.pastes.contains_key(&ch)) {
+            menu_state.last_filter.clear();
+            menu_state.selected = 0;
+            return None;
+        }
+
+        let (kind, items) = if !buf.as_str().contains('\n') && start == 0 && token.starts_with('/')
+        {
+            (
+                MenuKind::Command,
+                filter_command_items(&token, &self.commands),
+            )
         } else if token.starts_with('@') {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            complete_path(&token, &cwd)
+            (MenuKind::Path, path_menu_items(&token, &cwd))
         } else {
-            CompletionResult::None
+            menu_state.last_filter.clear();
+            menu_state.selected = 0;
+            return None;
         };
 
-        match result {
-            CompletionResult::None => None,
-            CompletionResult::Single(replacement) => {
-                buf.replace_char_range(start, end, &replacement);
-                self.last_tab_snapshot = None;
-                None
-            }
-            CompletionResult::Multiple { common, candidates } => {
-                if common.chars().count() > token.chars().count() {
-                    buf.replace_char_range(start, end, &common);
-                    self.last_tab_snapshot = Some(buf.as_str().to_string());
-                    None
-                } else {
-                    self.last_tab_snapshot = Some(buf.as_str().to_string());
-                    Some(candidates)
-                }
-            }
+        if items.is_empty() {
+            menu_state.last_filter = token;
+            menu_state.selected = 0;
+            return None;
         }
+
+        if menu_state.last_filter != token {
+            menu_state.last_filter = token.clone();
+            menu_state.selected = 0;
+        } else if menu_state.selected >= items.len() {
+            menu_state.selected = 0;
+        }
+
+        Some(MenuView {
+            kind,
+            token_start: start,
+            token_end: end,
+            token,
+            items,
+            selected: menu_state.selected,
+        })
     }
 }
 
@@ -275,6 +443,8 @@ impl LineEditor {
 struct EditBuffer {
     text: String,
     cursor: usize,
+    pastes: HashMap<char, PasteChip>,
+    next_paste_id: u32,
 }
 
 impl EditBuffer {
@@ -282,6 +452,8 @@ impl EditBuffer {
         Self {
             text: String::new(),
             cursor: 0,
+            pastes: HashMap::new(),
+            next_paste_id: 0,
         }
     }
 
@@ -291,6 +463,8 @@ impl EditBuffer {
         Self {
             text: text.to_string(),
             cursor,
+            pastes: HashMap::new(),
+            next_paste_id: 0,
         }
     }
 
@@ -332,6 +506,87 @@ impl EditBuffer {
         self.cursor += s.chars().count();
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn insert_paste(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let line_count = if normalized.is_empty() {
+            0
+        } else {
+            normalized.matches('\n').count() + 1
+        };
+        let char_count = normalized.chars().count();
+        let should_collapse =
+            line_count >= PASTE_COLLAPSE_MIN_LINES || char_count >= PASTE_COLLAPSE_MIN_CHARS;
+        if should_collapse
+            && self.next_paste_id <= PASTE_SENTINEL_MAX - PASTE_SENTINEL_BASE
+            && let Some(sentinel) = char::from_u32(PASTE_SENTINEL_BASE + self.next_paste_id)
+        {
+            let label = if line_count >= 2 {
+                format!("[+{line_count} lines]")
+            } else {
+                format!("[+{char_count} chars]")
+            };
+            self.next_paste_id += 1;
+            self.pastes.insert(
+                sentinel,
+                PasteChip {
+                    content: normalized,
+                    label,
+                },
+            );
+            self.insert_char(sentinel);
+        } else {
+            self.insert_str(&normalized);
+        }
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn expand_text(&self) -> String {
+        if self.pastes.is_empty() {
+            return self.text.clone();
+        }
+        let mut out = String::with_capacity(self.text.len());
+        for ch in self.text.chars() {
+            if let Some(chip) = self.pastes.get(&ch) {
+                out.push_str(&chip.content);
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn display_width_of(&self, slice: &str) -> usize {
+        slice
+            .chars()
+            .map(|ch| {
+                self.pastes
+                    .get(&ch)
+                    .map(|chip| chip.label.chars().count())
+                    .unwrap_or(1)
+            })
+            .sum()
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn render_line_display(&self, line: &str) -> String {
+        if self.pastes.is_empty() {
+            return line.to_string();
+        }
+        let mut out = String::with_capacity(line.len());
+        for ch in line.chars() {
+            if let Some(chip) = self.pastes.get(&ch) {
+                out.push_str("\x1b[36m");
+                out.push_str(&chip.label);
+                out.push_str("\x1b[0m");
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
     fn backspace(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
@@ -369,12 +624,143 @@ impl EditBuffer {
         true
     }
 
-    fn move_home(&mut self) {
-        self.cursor = 0;
-    }
-
     fn move_end(&mut self) {
         self.cursor = self.char_len();
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn move_line_home(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut pos = self.cursor.min(chars.len());
+        while pos > 0 && chars[pos - 1] != '\n' {
+            pos -= 1;
+        }
+        self.cursor = pos;
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn move_line_end(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut pos = self.cursor.min(chars.len());
+        while pos < chars.len() && chars[pos] != '\n' {
+            pos += 1;
+        }
+        self.cursor = pos;
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn move_word_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut pos = self.cursor.min(chars.len());
+        while pos > 0 && chars[pos - 1].is_whitespace() {
+            pos -= 1;
+        }
+        while pos > 0 && !chars[pos - 1].is_whitespace() {
+            pos -= 1;
+        }
+        self.cursor = pos;
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn move_word_right(&mut self) {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut pos = self.cursor.min(chars.len());
+        while pos < chars.len() && !chars[pos].is_whitespace() {
+            pos += 1;
+        }
+        while pos < chars.len() && chars[pos].is_whitespace() {
+            pos += 1;
+        }
+        self.cursor = pos;
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn delete_next_word(&mut self) -> bool {
+        let chars: Vec<char> = self.text.chars().collect();
+        let start_pos = self.cursor.min(chars.len());
+        if start_pos >= chars.len() {
+            return false;
+        }
+        let mut end_pos = start_pos;
+        while end_pos < chars.len() && chars[end_pos].is_whitespace() {
+            end_pos += 1;
+        }
+        while end_pos < chars.len() && !chars[end_pos].is_whitespace() {
+            end_pos += 1;
+        }
+        let start = self.byte_index(start_pos);
+        let end = self.byte_index(end_pos);
+        self.text.drain(start..end);
+        true
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn transpose_chars(&mut self) {
+        let len = self.char_len();
+        if len < 2 || self.cursor == 0 {
+            return;
+        }
+        let right = if self.cursor >= len {
+            len - 1
+        } else {
+            self.cursor
+        };
+        let left = right - 1;
+        let mut chars: Vec<char> = self.text.chars().collect();
+        chars.swap(left, right);
+        self.text = chars.into_iter().collect();
+        self.cursor = (right + 1).min(len);
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn move_up_line(&mut self) -> bool {
+        let chars: Vec<char> = self.text.chars().collect();
+        let pos = self.cursor.min(chars.len());
+        let mut line_start = pos;
+        while line_start > 0 && chars[line_start - 1] != '\n' {
+            line_start -= 1;
+        }
+        if line_start == 0 {
+            return false;
+        }
+        let col = pos - line_start;
+        let prev_line_end = line_start - 1;
+        let mut prev_line_start = prev_line_end;
+        while prev_line_start > 0 && chars[prev_line_start - 1] != '\n' {
+            prev_line_start -= 1;
+        }
+        let prev_len = prev_line_end - prev_line_start;
+        self.cursor = prev_line_start + col.min(prev_len);
+        true
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn move_down_line(&mut self) -> bool {
+        let chars: Vec<char> = self.text.chars().collect();
+        let pos = self.cursor.min(chars.len());
+        let mut line_start = pos;
+        while line_start > 0 && chars[line_start - 1] != '\n' {
+            line_start -= 1;
+        }
+        let mut line_end = pos;
+        while line_end < chars.len() && chars[line_end] != '\n' {
+            line_end += 1;
+        }
+        if line_end >= chars.len() {
+            return false;
+        }
+        let col = pos - line_start;
+        let next_line_start = line_end + 1;
+        let mut next_line_end = next_line_start;
+        while next_line_end < chars.len() && chars[next_line_end] != '\n' {
+            next_line_end += 1;
+        }
+        let next_len = next_line_end - next_line_start;
+        self.cursor = next_line_start + col.min(next_len);
+        true
     }
 
     fn clear_to_start(&mut self) {
@@ -411,6 +797,8 @@ impl EditBuffer {
         self.text.clear();
         self.text.push_str(value);
         self.cursor = self.char_len();
+        self.pastes.clear();
+        self.next_paste_id = 0;
     }
 
     fn current_word_range(&self) -> (usize, usize) {
@@ -444,34 +832,148 @@ impl EditBuffer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CompletionResult {
-    None,
-    Single(String),
-    Multiple {
-        common: String,
-        candidates: Vec<String>,
-    },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuKind {
+    Command,
+    Path,
 }
 
-fn complete_command(token: &str, commands: &[String]) -> CompletionResult {
-    let mut matches: Vec<String> = commands
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuItem {
+    value: String,
+    description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuView {
+    kind: MenuKind,
+    token_start: usize,
+    token_end: usize,
+    token: String,
+    items: Vec<MenuItem>,
+    selected: usize,
+}
+
+#[derive(Debug, Default)]
+struct MenuState {
+    dismissed: bool,
+    selected: usize,
+    last_filter: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptAction {
+    ContinueDir,
+    Done,
+}
+
+fn accept_menu_item(buf: &mut EditBuffer, menu: &MenuView) -> Option<AcceptAction> {
+    let item = menu.items.get(menu.selected)?;
+    buf.replace_char_range(menu.token_start, menu.token_end, &item.value);
+    if item.value.ends_with('/') {
+        Some(AcceptAction::ContinueDir)
+    } else {
+        Some(AcceptAction::Done)
+    }
+}
+
+#[cfg(unix)]
+fn accept_menu_into_state(buf: &mut EditBuffer, view: &MenuView, menu_state: &mut MenuState) {
+    if let Some(action) = accept_menu_item(buf, view) {
+        match action {
+            AcceptAction::ContinueDir => {
+                menu_state.dismissed = false;
+                menu_state.selected = 0;
+            }
+            AcceptAction::Done => {
+                menu_state.dismissed = true;
+            }
+        }
+    }
+}
+
+fn menu_window(total: usize, selected: usize, max_rows: usize) -> (usize, usize) {
+    if total <= max_rows {
+        return (0, total);
+    }
+    let clamped = selected.min(total.saturating_sub(1));
+    let mut start = clamped.saturating_sub(max_rows / 2);
+    if start + max_rows > total {
+        start = total - max_rows;
+    }
+    (start, start + max_rows)
+}
+
+fn normalize_command_name(name: &str) -> String {
+    if name.starts_with('/') {
+        name.to_string()
+    } else {
+        format!("/{name}")
+    }
+}
+
+fn filter_command_items(token: &str, commands: &[CommandItem]) -> Vec<MenuItem> {
+    let query = token.to_lowercase();
+    let mut prefix_matches: Vec<MenuItem> = commands
         .iter()
-        .map(|cmd| {
-            if cmd.starts_with('/') {
-                cmd.clone()
+        .map(|cmd| MenuItem {
+            value: normalize_command_name(&cmd.name),
+            description: cmd.description.clone(),
+        })
+        .filter(|item| item.value.to_lowercase().starts_with(&query))
+        .collect();
+
+    if !prefix_matches.is_empty() {
+        prefix_matches.sort_by(|a, b| a.value.cmp(&b.value));
+        prefix_matches.dedup_by(|a, b| a.value == b.value);
+        return prefix_matches;
+    }
+
+    let query_bare = query.strip_prefix('/').unwrap_or(&query);
+    if token.len() <= 1 || query_bare.is_empty() {
+        return Vec::new();
+    }
+
+    let mut sub_matches: Vec<(bool, MenuItem)> = commands
+        .iter()
+        .filter_map(|cmd| {
+            let value = normalize_command_name(&cmd.name);
+            let name_hit = value.to_lowercase().contains(query_bare);
+            let desc_hit = cmd.description.to_lowercase().contains(query_bare);
+            if name_hit || desc_hit {
+                Some((
+                    !name_hit,
+                    MenuItem {
+                        value,
+                        description: cmd.description.clone(),
+                    },
+                ))
             } else {
-                format!("/{cmd}")
+                None
             }
         })
-        .filter(|cmd| cmd.starts_with(token))
         .collect();
-    matches.sort();
-    matches.dedup();
-    finalize_completion(matches)
+
+    sub_matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.value.cmp(&b.1.value)));
+    sub_matches.dedup_by(|a, b| a.1.value == b.1.value);
+    sub_matches.into_iter().map(|(_, item)| item).collect()
 }
 
-fn complete_path(token: &str, cwd: &Path) -> CompletionResult {
+fn path_menu_items(token: &str, cwd: &Path) -> Vec<MenuItem> {
+    list_path_candidates(token, cwd)
+        .into_iter()
+        .map(|value| {
+            let description = if value.ends_with('/') {
+                "dir".to_string()
+            } else {
+                String::new()
+            };
+            MenuItem { value, description }
+        })
+        .collect()
+}
+
+fn list_path_candidates(token: &str, cwd: &Path) -> Vec<String> {
     let raw = token.strip_prefix('@').unwrap_or(token);
     let (dir_prefix, name_prefix) = match raw.rfind('/') {
         Some(pos) => (&raw[..=pos], &raw[pos + 1..]),
@@ -485,7 +987,7 @@ fn complete_path(token: &str, cwd: &Path) -> CompletionResult {
     };
 
     let Ok(entries) = fs::read_dir(&search_dir) else {
-        return CompletionResult::None;
+        return Vec::new();
     };
 
     let mut matches = Vec::new();
@@ -510,9 +1012,38 @@ fn complete_path(token: &str, cwd: &Path) -> CompletionResult {
 
     matches.sort();
     matches.dedup();
+    matches
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompletionResult {
+    None,
+    Single(String),
+    Multiple {
+        common: String,
+        candidates: Vec<String>,
+    },
+}
+
+#[cfg(test)]
+fn complete_command(token: &str, commands: &[String]) -> CompletionResult {
+    let mut matches: Vec<String> = commands
+        .iter()
+        .map(|cmd| normalize_command_name(cmd))
+        .filter(|cmd| cmd.starts_with(token))
+        .collect();
+    matches.sort();
+    matches.dedup();
     finalize_completion(matches)
 }
 
+#[cfg(test)]
+fn complete_path(token: &str, cwd: &Path) -> CompletionResult {
+    finalize_completion(list_path_candidates(token, cwd))
+}
+
+#[cfg(test)]
 fn finalize_completion(mut matches: Vec<String>) -> CompletionResult {
     match matches.len() {
         0 => CompletionResult::None,
@@ -527,6 +1058,7 @@ fn finalize_completion(mut matches: Vec<String>) -> CompletionResult {
     }
 }
 
+#[cfg(test)]
 fn longest_common_prefix(items: &[String]) -> String {
     let Some(first) = items.first() else {
         return String::new();
@@ -666,10 +1198,85 @@ fn write_crlf(stdout: &mut io::Stdout) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(unix)]
+fn format_menu_row(item: &MenuItem, selected: bool) -> String {
+    let content_budget = MAX_MENU_LINE_WIDTH.saturating_sub(4);
+    let name_len = item.value.chars().count();
+    let (name_display, desc_display) = if item.description.is_empty() {
+        let padded_width = name_len.max(MENU_NAME_WIDTH).min(content_budget);
+        (
+            format!(
+                "{:<width$}",
+                truncate_chars(&item.value, content_budget),
+                width = padded_width
+            ),
+            String::new(),
+        )
+    } else {
+        let name_col = if name_len <= MENU_NAME_WIDTH {
+            MENU_NAME_WIDTH
+        } else {
+            name_len.min(40)
+        };
+        let desc_budget = content_budget.saturating_sub(name_col + 1);
+        (
+            format!(
+                "{:<width$}",
+                truncate_chars(&item.value, name_col),
+                width = name_col
+            ),
+            truncate_chars(&item.description, desc_budget),
+        )
+    };
+
+    if selected {
+        format!("  \x1b[36;1m▸ {name_display}\x1b[0m \x1b[90m{desc_display}\x1b[0m")
+    } else {
+        format!("    {name_display} \x1b[90m{desc_display}\x1b[0m")
+    }
+}
+
+#[cfg(unix)]
+fn render_menu(stdout: &mut io::Stdout, menu: &MenuView) -> io::Result<usize> {
+    if menu.items.is_empty() {
+        return Ok(0);
+    }
+    let (win_start, win_end) = menu_window(menu.items.len(), menu.selected, MAX_MENU_ROWS);
+    for (offset, item) in menu.items[win_start..win_end].iter().enumerate() {
+        let row = format_menu_row(item, win_start + offset == menu.selected);
+        stdout.write_all(b"\r\n")?;
+        stdout.write_all(row.as_bytes())?;
+    }
+    write!(
+        stdout,
+        "\r\n  \x1b[90m↑/↓ navigate · Tab complete · Enter run · Esc close  ({}/{})\x1b[0m",
+        menu.selected + 1,
+        menu.items.len()
+    )?;
+    Ok((win_end - win_start) + 1)
+}
+
+#[cfg(unix)]
 fn render_buffer(
     stdout: &mut io::Stdout,
     prompt: &str,
     buf: &EditBuffer,
+    menu: Option<&MenuView>,
     state: &mut RenderState,
 ) -> io::Result<()> {
     if state.cursor_row > 0 {
@@ -684,10 +1291,16 @@ fn render_buffer(
             stdout.write_all(b"\r\n")?;
             stdout.write_all(CONTINUATION_PROMPT.as_bytes())?;
         }
-        stdout.write_all(part.as_bytes())?;
+        let rendered = buf.render_line_display(part);
+        stdout.write_all(rendered.as_bytes())?;
         total_rows += 1;
     }
     total_rows -= 1;
+
+    let extra_rows = match menu {
+        Some(view) => render_menu(stdout, view)?,
+        None => 0,
+    };
 
     let before_cursor = &buf.text[..buf.byte_index(buf.cursor)];
     let cursor_row = before_cursor.matches('\n').count();
@@ -697,9 +1310,9 @@ fn render_buffer(
         CONTINUATION_PROMPT.chars().count()
     };
     let tail = before_cursor.rsplit('\n').next().unwrap_or("");
-    let cursor_col = line_prefix_width + tail.chars().count();
+    let cursor_col = line_prefix_width + buf.display_width_of(tail);
 
-    let rows_from_bottom = total_rows.saturating_sub(1 + cursor_row);
+    let rows_from_bottom = total_rows.saturating_sub(1 + cursor_row) + extra_rows;
     if rows_from_bottom > 0 {
         write!(stdout, "\x1b[{}A", rows_from_bottom)?;
     }
@@ -720,21 +1333,28 @@ enum Key {
     Paste(String),
     Enter,
     AltEnter,
+    Esc,
     Backspace,
     Delete,
+    DeleteNextWord,
     Tab,
+    ShiftTab,
     Left,
     Right,
+    WordLeft,
+    WordRight,
     Up,
     Down,
     Home,
     End,
+    Transpose,
     CtrlC,
     CtrlD,
     CtrlK,
     CtrlL,
     CtrlU,
     CtrlW,
+    CtrlZ,
     Unknown,
 }
 
@@ -821,8 +1441,12 @@ fn read_key(reader: &mut io::StdinLock<'_>) -> io::Result<Option<Key>> {
         0x0b => Key::CtrlK,
         0x0c => Key::CtrlL,
         0x0d => Key::Enter,
+        0x0e => Key::Down,
+        0x10 => Key::Up,
+        0x14 => Key::Transpose,
         0x15 => Key::CtrlU,
         0x17 => Key::CtrlW,
+        0x1a => Key::CtrlZ,
         0x1b => read_escape_sequence(reader)?,
         0x20..=0x7e => Key::Char(b as char),
         0xc0..=0xff => read_utf8_char(reader, b)?,
@@ -860,14 +1484,18 @@ fn read_utf8_char(reader: &mut io::StdinLock<'_>, first: u8) -> io::Result<Key> 
 
 #[cfg(unix)]
 fn read_escape_sequence(reader: &mut io::StdinLock<'_>) -> io::Result<Key> {
-    if !has_pending_byte(50) {
-        return Ok(Key::Unknown);
+    if !has_pending_byte(20) {
+        return Ok(Key::Esc);
     }
     let Some(next) = read_byte(reader)? else {
-        return Ok(Key::Unknown);
+        return Ok(Key::Esc);
     };
     match next {
         b'\r' | b'\n' => Ok(Key::AltEnter),
+        0x7f | 0x08 => Ok(Key::CtrlW),
+        b'b' | b'B' => Ok(Key::WordLeft),
+        b'f' | b'F' => Ok(Key::WordRight),
+        b'd' | b'D' => Ok(Key::DeleteNextWord),
         b'[' => read_csi_sequence(reader),
         b'O' => read_ss3_sequence(reader),
         _ => Ok(Key::Unknown),
@@ -896,9 +1524,22 @@ fn read_csi_sequence(reader: &mut io::StdinLock<'_>) -> io::Result<Key> {
         b"B" => Key::Down,
         b"C" => Key::Right,
         b"D" => Key::Left,
+        b"Z" => Key::ShiftTab,
         b"H" | b"1~" | b"7~" => Key::Home,
         b"F" | b"4~" | b"8~" => Key::End,
         b"3~" => Key::Delete,
+        b"1;5D" | b"5D" | b"1;3D" | b"3D" => Key::WordLeft,
+        b"1;5C" | b"5C" | b"1;3C" | b"3C" => Key::WordRight,
+        b"3;5~" | b"3;3~" => Key::DeleteNextWord,
+        b"127;5u" | b"8;5u" | b"127;3u" => Key::CtrlW,
+        b"13;2u" | b"13;3u" | b"27;2;13~" => Key::AltEnter,
+        b"99;5u" => Key::CtrlC,
+        b"100;5u" => Key::CtrlD,
+        b"119;5u" => Key::CtrlW,
+        b"117;5u" => Key::CtrlU,
+        b"107;5u" => Key::CtrlK,
+        b"108;5u" => Key::CtrlL,
+        b"122;5u" => Key::CtrlZ,
         _ => Key::Unknown,
     };
     Ok(key)
@@ -1060,5 +1701,331 @@ mod tests {
         assert!(buf.take_trailing_continuation());
         assert_eq!(buf.as_str(), "echo hello \n");
         assert!(!buf.take_trailing_continuation());
+    }
+
+    #[test]
+    fn command_item_prefix_and_substring_filtering() {
+        let cmds = vec![
+            CommandItem {
+                name: "/providers".to_string(),
+                description: "List configured API providers".to_string(),
+            },
+            CommandItem {
+                name: "model".to_string(),
+                description: "Switch active model".to_string(),
+            },
+            CommandItem {
+                name: "/help".to_string(),
+                description: "Show command reference".to_string(),
+            },
+            CommandItem {
+                name: "/clear".to_string(),
+                description: "Reset conversation history".to_string(),
+            },
+            CommandItem {
+                name: "/models".to_string(),
+                description: "Browse available models".to_string(),
+            },
+        ];
+
+        // Case-insensitive prefix match, sorted alphabetically.
+        let prefix = filter_command_items("/MO", &cmds);
+        let values: Vec<&str> = prefix.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(values, vec!["/model", "/models"]);
+
+        // Bare `/` returns all commands sorted alphabetically with normalized leading `/`.
+        let all = filter_command_items("/", &cmds);
+        let all_values: Vec<&str> = all.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(
+            all_values,
+            vec!["/clear", "/help", "/model", "/models", "/providers"]
+        );
+
+        // Zero prefix matches with len > 1 falls back to substring on name then description.
+        let sub_name = filter_command_items("/vid", &cmds);
+        let sub_name_values: Vec<&str> = sub_name.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(sub_name_values, vec!["/providers"]);
+
+        let sub_desc = filter_command_items("/api", &cmds);
+        let sub_desc_values: Vec<&str> = sub_desc.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(sub_desc_values, vec!["/providers"]);
+
+        // Name matches appear before description-only matches.
+        let mut cmds_with_hist = cmds.clone();
+        cmds_with_hist.push(CommandItem {
+            name: "/history".to_string(),
+            description: "Show recent prompts".to_string(),
+        });
+        let mixed = filter_command_items("/ist", &cmds_with_hist);
+        let mixed_values: Vec<&str> = mixed.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(mixed_values, vec!["/history", "/clear", "/providers"]);
+    }
+
+    #[test]
+    fn menu_window_sliding_selection() {
+        assert_eq!(menu_window(0, 0, 8), (0, 0));
+        assert_eq!(menu_window(5, 3, 8), (0, 5));
+        assert_eq!(menu_window(12, 0, 8), (0, 8));
+        assert_eq!(menu_window(12, 4, 8), (0, 8));
+        assert_eq!(menu_window(12, 5, 8), (1, 9));
+        assert_eq!(menu_window(12, 11, 8), (4, 12));
+        assert_eq!(menu_window(12, 99, 8), (4, 12));
+    }
+
+    #[test]
+    fn accept_menu_item_slash_command_vs_directory_path() {
+        let mut buf = EditBuffer::from_text("/pro");
+        let cmd_menu = MenuView {
+            kind: MenuKind::Command,
+            token_start: 0,
+            token_end: 4,
+            token: "/pro".to_string(),
+            items: vec![MenuItem {
+                value: "/providers".to_string(),
+                description: "List providers".to_string(),
+            }],
+            selected: 0,
+        };
+        assert_eq!(
+            accept_menu_item(&mut buf, &cmd_menu),
+            Some(AcceptAction::Done)
+        );
+        assert_eq!(buf.as_str(), "/providers");
+
+        let mut path_buf = EditBuffer::from_text("read @s");
+        let dir_menu = MenuView {
+            kind: MenuKind::Path,
+            token_start: 5,
+            token_end: 7,
+            token: "@s".to_string(),
+            items: vec![
+                MenuItem {
+                    value: "@src/".to_string(),
+                    description: "dir".to_string(),
+                },
+                MenuItem {
+                    value: "@src/main.rs".to_string(),
+                    description: String::new(),
+                },
+            ],
+            selected: 0,
+        };
+        assert_eq!(
+            accept_menu_item(&mut path_buf, &dir_menu),
+            Some(AcceptAction::ContinueDir)
+        );
+        assert_eq!(path_buf.as_str(), "read @src/");
+
+        let mut file_buf = EditBuffer::from_text("read @src/m");
+        let file_menu = MenuView {
+            kind: MenuKind::Path,
+            token_start: 5,
+            token_end: 11,
+            token: "@src/m".to_string(),
+            items: vec![MenuItem {
+                value: "@src/main.rs".to_string(),
+                description: String::new(),
+            }],
+            selected: 0,
+        };
+        assert_eq!(
+            accept_menu_item(&mut file_buf, &file_menu),
+            Some(AcceptAction::Done)
+        );
+        assert_eq!(file_buf.as_str(), "read @src/main.rs");
+    }
+
+    #[test]
+    fn compute_menu_suppresses_slash_on_multiline_and_tracks_selection() {
+        let mut editor = LineEditor::with_command_items(
+            None,
+            vec![
+                CommandItem {
+                    name: "/help".to_string(),
+                    description: "Help".to_string(),
+                },
+                CommandItem {
+                    name: "/history".to_string(),
+                    description: "History".to_string(),
+                },
+            ],
+        );
+        let mut menu_state = MenuState::default();
+
+        let single = EditBuffer::from_text("/h");
+        let view = editor.compute_menu(&single, &mut menu_state).expect("menu");
+        assert_eq!(view.kind, MenuKind::Command);
+        assert_eq!(view.items.len(), 2);
+        assert_eq!(view.selected, 0);
+
+        menu_state.selected = 1;
+        let view = editor.compute_menu(&single, &mut menu_state).expect("menu");
+        assert_eq!(view.selected, 1);
+
+        let narrower = EditBuffer::from_text("/hi");
+        let view = editor
+            .compute_menu(&narrower, &mut menu_state)
+            .expect("menu");
+        assert_eq!(view.selected, 0);
+        assert_eq!(view.items[0].value, "/history");
+
+        let multiline = EditBuffer::from_text("/h\nsecond");
+        assert!(editor.compute_menu(&multiline, &mut menu_state).is_none());
+
+        editor.set_command_items(vec![CommandItem {
+            name: "/clear".to_string(),
+            description: "Clear".to_string(),
+        }]);
+        let clear_buf = EditBuffer::from_text("/c");
+        let view = editor
+            .compute_menu(&clear_buf, &mut menu_state)
+            .expect("menu");
+        assert_eq!(view.items[0].value, "/clear");
+    }
+
+    #[test]
+    fn large_paste_collapses_to_chip_and_expands_on_submit() {
+        let fifty_lines = (1..=50)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut buf = EditBuffer::new();
+        buf.insert_str("before ");
+        buf.insert_paste(&fifty_lines);
+        buf.insert_str(" after");
+
+        assert_eq!(buf.pastes.len(), 1);
+        assert_eq!(buf.char_len(), "before ".len() + 1 + " after".len());
+        assert_eq!(
+            buf.render_line_display(buf.as_str()),
+            "before \x1b[36m[+50 lines]\x1b[0m after"
+        );
+        assert_eq!(buf.expand_text(), format!("before {fifty_lines} after"));
+
+        let long_line = "a".repeat(500);
+        let mut char_buf = EditBuffer::new();
+        char_buf.insert_paste(&long_line);
+
+        assert_eq!(char_buf.pastes.len(), 1);
+        assert_eq!(char_buf.char_len(), 1);
+        assert_eq!(
+            char_buf.render_line_display(char_buf.as_str()),
+            "\x1b[36m[+500 chars]\x1b[0m"
+        );
+        assert_eq!(char_buf.expand_text(), long_line);
+
+        char_buf.replace("history entry");
+        assert!(char_buf.pastes.is_empty());
+        assert_eq!(char_buf.next_paste_id, 0);
+        assert_eq!(char_buf.expand_text(), "history entry");
+    }
+
+    #[test]
+    fn small_paste_stays_inline() {
+        let mut buf = EditBuffer::new();
+        buf.insert_paste("first\r\nsecond\r");
+
+        assert!(buf.pastes.is_empty());
+        assert_eq!(buf.as_str(), "first\nsecond\n");
+        assert_eq!(buf.expand_text(), "first\nsecond\n");
+        assert_eq!(buf.render_line_display(buf.as_str()), "first\nsecond\n");
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_entire_paste_chip_atomically() {
+        let fifty_lines = (1..=50)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut buf = EditBuffer::new();
+        buf.insert_str("a");
+        buf.insert_paste(&fifty_lines);
+        buf.insert_str("b");
+
+        assert_eq!(buf.char_len(), 3);
+        assert_eq!(buf.cursor, 3);
+
+        // Move left over 'b', then one left jumps the entire chip.
+        assert!(buf.move_left());
+        assert_eq!(buf.cursor, 2);
+        assert!(buf.move_left());
+        assert_eq!(buf.cursor, 1);
+
+        // One right jumps back across the entire chip.
+        assert!(buf.move_right());
+        assert_eq!(buf.cursor, 2);
+
+        // One backspace deletes the entire 50-line chip.
+        assert!(buf.backspace());
+        assert_eq!(buf.as_str(), "ab");
+        assert_eq!(buf.expand_text(), "ab");
+        assert_eq!(buf.cursor, 1);
+
+        // Re-insert chip at cursor 1, step left before it, and delete atomically.
+        buf.insert_paste(&fifty_lines);
+        assert_eq!(buf.cursor, 2);
+        assert!(buf.move_left());
+        assert_eq!(buf.cursor, 1);
+        assert!(buf.delete());
+        assert_eq!(buf.as_str(), "ab");
+        assert_eq!(buf.expand_text(), "ab");
+    }
+
+    #[test]
+    fn multiple_paste_chips_and_display_width() {
+        let ten_lines = (1..=10)
+            .map(|i| format!("L{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_line = "x".repeat(450);
+
+        let mut buf = EditBuffer::new();
+        buf.insert_str("hi ");
+        buf.insert_paste(&ten_lines);
+        buf.insert_str(" + ");
+        buf.insert_paste(&long_line);
+
+        let chip1_width = "[+10 lines]".chars().count();
+        let chip2_width = "[+450 chars]".chars().count();
+        assert_eq!(
+            buf.display_width_of(buf.as_str()),
+            "hi ".len() + chip1_width + " + ".len() + chip2_width
+        );
+        assert_eq!(
+            buf.display_width_of(buf.slice_chars(0, 4)),
+            "hi ".len() + chip1_width
+        );
+        assert_eq!(
+            buf.render_line_display(buf.as_str()),
+            "hi \x1b[36m[+10 lines]\x1b[0m + \x1b[36m[+450 chars]\x1b[0m"
+        );
+        assert_eq!(buf.expand_text(), format!("hi {ten_lines} + {long_line}"));
+
+        // Menu triggering is suppressed when the active token contains a paste sentinel.
+        let editor = LineEditor::with_command_items(
+            None,
+            vec![CommandItem {
+                name: "/help".to_string(),
+                description: "Help".to_string(),
+            }],
+        );
+        let mut menu_state = MenuState::default();
+        let mut slash_buf = EditBuffer::new();
+        slash_buf.insert_str("/");
+        slash_buf.insert_paste(&ten_lines);
+        assert!(editor.compute_menu(&slash_buf, &mut menu_state).is_none());
+
+        // Delete only the first chip; second chip remains intact and expands cleanly.
+        buf.cursor = 4;
+        assert!(buf.backspace());
+        assert_eq!(
+            buf.render_line_display(buf.as_str()),
+            "hi  + \x1b[36m[+450 chars]\x1b[0m"
+        );
+        assert_eq!(buf.expand_text(), format!("hi  + {long_line}"));
+        assert_eq!(
+            buf.display_width_of(buf.as_str()),
+            "hi  + ".len() + chip2_width
+        );
     }
 }

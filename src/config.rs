@@ -121,6 +121,7 @@ pub struct McpConfig {
 pub struct UiConfig {
     pub show_banner: Option<bool>,
     pub color: Option<bool>,
+    pub collapse_tools: Option<bool>,
 }
 
 /// Result of layered config loading.

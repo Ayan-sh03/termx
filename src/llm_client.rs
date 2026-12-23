@@ -66,6 +66,7 @@ pub struct LlmClient {
     reasoning_effort: Option<String>,
     thinking_budget_tokens: Option<u32>,
     prompt_cache: bool,
+    session_id: Arc<RwLock<String>>,
 }
 
 impl LlmClient {
@@ -101,6 +102,7 @@ impl LlmClient {
             reasoning_effort: None,
             thinking_budget_tokens: None,
             prompt_cache: true,
+            session_id: Arc::new(RwLock::new(uuid::Uuid::new_v4().to_string())),
         })
     }
 
@@ -131,6 +133,29 @@ impl LlmClient {
         self
     }
 
+    pub fn with_session_id(self, session_id: impl Into<String>) -> Self {
+        let id = session_id.into();
+        if !id.trim().is_empty()
+            && let Ok(mut guard) = self.session_id.write()
+        {
+            *guard = id;
+        }
+        self
+    }
+
+    fn opencode_session_header(&self) -> String {
+        let raw = self
+            .session_id
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+        if raw.starts_with("ses_") {
+            raw
+        } else {
+            format!("ses_{}", raw)
+        }
+    }
+
     fn resolved_thinking_budget(&self) -> Option<u32> {
         if let Some(budget) = self.thinking_budget_tokens {
             return (budget >= 1024).then_some(budget);
@@ -159,12 +184,23 @@ impl LlmClient {
     }
 
     fn auth_request(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match self.api {
+        let mut request = match self.api {
             ApiFlavor::Messages => request
                 .header("x-api-key", &self.api_key)
                 .header("anthropic-version", "2023-06-01"),
             ApiFlavor::Chat | ApiFlavor::Responses => request.bearer_auth(&self.api_key),
         }
+        .header("User-Agent", format!("termx/{}", crate::cli::VERSION));
+
+        if self.base_url.to_ascii_lowercase().contains("opencode.ai") {
+            request = request
+                .header("x-opencode-session", self.opencode_session_header())
+                .header(
+                    "x-opencode-request",
+                    format!("req_{}", uuid::Uuid::new_v4()),
+                );
+        }
+        request
     }
 
     pub fn usage_snapshot(&self) -> Usage {
@@ -2005,11 +2041,59 @@ impl LlmClientTrait for LlmClient {
             *current = model.to_string();
         }
     }
+
+    fn set_session_id(&self, session_id: &str) {
+        if !session_id.trim().is_empty()
+            && let Ok(mut current) = self.session_id.write()
+        {
+            *current = session_id.to_string();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_endpoints_receive_session_and_request_headers() {
+        let client = LlmClient::new(
+            "https://opencode.ai/inference/go/v1".into(),
+            "oc_sk_test".into(),
+            "kimi-k2.5".into(),
+        )
+        .unwrap()
+        .with_session_id("f69931a7");
+        let req = client
+            .auth_request(client.http.post(client.endpoint()))
+            .build()
+            .unwrap();
+        assert_eq!(
+            req.headers()
+                .get("x-opencode-session")
+                .and_then(|v| v.to_str().ok()),
+            Some("ses_f69931a7")
+        );
+        assert!(
+            req.headers()
+                .get("x-opencode-request")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("req_"))
+        );
+
+        let other = LlmClient::new(
+            "https://api.openai.com/v1".into(),
+            "sk-test".into(),
+            "gpt-5".into(),
+        )
+        .unwrap()
+        .with_session_id("abc");
+        let other_req = other
+            .auth_request(other.http.post(other.endpoint()))
+            .build()
+            .unwrap();
+        assert!(other_req.headers().get("x-opencode-session").is_none());
+    }
 
     #[test]
     fn anthropic_messages_convert_system_and_tools() {

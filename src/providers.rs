@@ -29,7 +29,7 @@ const PRESETS: &[ProviderPreset] = &[
         base_url: DEFAULT_OPENCODE_GO_BASE_URL,
         api: ApiFlavor::Chat,
         env_keys: &["OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"],
-        default_model: "kimi-k2.5",
+        default_model: "kimi-k3.1-pro",
         requires_key: true,
     },
     ProviderPreset {
@@ -502,16 +502,28 @@ async fn poll_device_token(
 /// Checks `$XDG_DATA_HOME/opencode/auth.json` or `$HOME/.local/share/opencode/auth.json`.
 /// Returns `None` silently if the file does not exist or does not contain a matching entry.
 pub fn read_opencode_cli_token(provider: &str) -> Option<String> {
-    let path = opencode_cli_auth_path()?;
-    let raw = fs::read_to_string(path).ok()?;
-    parse_opencode_auth_json(&raw, provider)
+    if let Some(dir) = opencode_cli_data_dir() {
+        let db_path = dir.join("opencode.db");
+        if db_path.is_file()
+            && let Some(token) = read_opencode_db_token(&db_path, provider)
+        {
+            return Some(token);
+        }
+        let json_path = dir.join("auth.json");
+        if let Ok(raw) = fs::read_to_string(json_path)
+            && let Some(token) = parse_opencode_auth_json(&raw, provider)
+        {
+            return Some(token);
+        }
+    }
+    None
 }
 
-fn opencode_cli_auth_path() -> Option<PathBuf> {
+fn opencode_cli_data_dir() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("opencode").join("auth.json"));
+            return Some(PathBuf::from(trimmed).join("opencode"));
         }
     }
     let home = std::env::var("HOME").ok()?;
@@ -523,9 +535,51 @@ fn opencode_cli_auth_path() -> Option<PathBuf> {
         PathBuf::from(trimmed)
             .join(".local")
             .join("share")
-            .join("opencode")
-            .join("auth.json"),
+            .join("opencode"),
     )
+}
+
+fn read_opencode_db_token(db_path: &Path, provider: &str) -> Option<String> {
+    let normalized = normalize_provider_id(provider);
+    let candidates: Vec<&str> = match normalized.as_str() {
+        "opencode-go" | "opencode-zen" => vec!["opencode-go", "opencode"],
+        other => vec![other],
+    };
+    let script = r#"
+import json, sqlite3, sys
+db_path = sys.argv[1]
+candidates = sys.argv[2:]
+con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+placeholders = ",".join("?" for _ in candidates)
+rows = con.execute(
+    f"SELECT integration_id, value FROM credential WHERE integration_id IN ({placeholders}) ORDER BY COALESCE(active, 0) DESC, COALESCE(time_updated, 0) DESC",
+    candidates,
+).fetchall()
+for _, raw in rows:
+    try:
+        obj = json.loads(raw)
+        tok = (obj.get("access") or obj.get("key") or "").strip()
+        if tok:
+            print(tok)
+            sys.exit(0)
+    except Exception:
+        pass
+"#;
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg("-c").arg(script).arg(db_path);
+    for c in candidates {
+        cmd.arg(c);
+    }
+    let out = cmd
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if token.is_empty() { None } else { Some(token) }
 }
 
 /// Parse an OpenCode CLI `auth.json` payload and extract the `"access"` or `"key"` token.
@@ -636,7 +690,7 @@ mod tests {
         assert_eq!(go.id, "opencode-go");
         assert_eq!(go.base_url, "https://opencode.ai/inference/go/v1");
         assert_eq!(go.api, ApiFlavor::Chat);
-        assert_eq!(go.default_model, "kimi-k2.5");
+        assert_eq!(go.default_model, "kimi-k3.1-pro");
         assert!(go.requires_key);
 
         assert_eq!(resolve_preset("go").unwrap().id, "opencode-go");

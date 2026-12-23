@@ -51,6 +51,8 @@ pub trait LlmClientTrait {
     }
 
     fn set_model(&self, _model: &str) {}
+
+    fn set_session_id(&self, _session_id: &str) {}
 }
 
 #[derive(Clone, Debug)]
