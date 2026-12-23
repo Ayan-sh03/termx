@@ -31,6 +31,10 @@ pub enum Action {
         path: Option<String>,
     },
     DeleteSession(String),
+    Auth {
+        subcommand: String,
+        provider: Option<String>,
+    },
     Init,
     Help,
     Version,
@@ -43,6 +47,10 @@ pub struct Cli {
     pub resume: Option<String>,
     pub fork: bool,
     pub model: Option<String>,
+    pub provider: Option<String>,
+    pub use_opencode_auth: bool,
+    pub worktree: bool,
+    pub no_lsp: bool,
     pub profile: Option<String>,
     pub reasoning: Option<String>,
     pub no_cache: bool,
@@ -82,6 +90,10 @@ impl Default for Cli {
             resume: None,
             fork: false,
             model: None,
+            provider: None,
+            use_opencode_auth: false,
+            worktree: false,
+            no_lsp: false,
             profile: None,
             reasoning: None,
             no_cache: false,
@@ -125,6 +137,7 @@ impl Cli {
         let mut positional: Vec<String> = Vec::new();
         let mut run_mode = false;
         let mut sessions_mode = false;
+        let mut auth_mode = false;
         let mut init_mode = false;
         let mut end_of_flags = false;
 
@@ -175,6 +188,9 @@ impl Cli {
                 }
                 "run" => run_mode = true,
                 "sessions" | "session" => sessions_mode = true,
+                "auth" if !run_mode && !sessions_mode && !init_mode && positional.is_empty() => {
+                    auth_mode = true;
+                }
                 "init" | "--init" => init_mode = true,
                 "-c" | "--continue" => cli.continue_session = true,
                 "-r" | "-s" | "--resume" | "--session" => {
@@ -182,6 +198,10 @@ impl Cli {
                 }
                 "--fork" => cli.fork = true,
                 "-m" | "--model" => cli.model = Some(take_value(&flag)?),
+                "--provider" => cli.provider = Some(take_value(&flag)?),
+                "--use-opencode-auth" => cli.use_opencode_auth = true,
+                "--worktree" | "-w" => cli.worktree = true,
+                "--no-lsp" => cli.no_lsp = true,
                 "--profile" => cli.profile = Some(take_value(&flag)?),
                 "--reasoning" | "--reasoning-effort" => cli.reasoning = Some(take_value(&flag)?),
                 "--no-cache" => cli.no_cache = true,
@@ -298,6 +318,37 @@ impl Cli {
                 [cmd, id] if cmd == "delete" || cmd == "rm" => Action::DeleteSession(id.clone()),
                 _ => Action::ListSessions,
             };
+        } else if auth_mode {
+            cli.action = match positional.as_slice() {
+                [] => Action::Auth {
+                    subcommand: "status".into(),
+                    provider: None,
+                },
+                [cmd] if cmd == "status" => Action::Auth {
+                    subcommand: "status".into(),
+                    provider: None,
+                },
+                [cmd, rest @ ..] if cmd == "login" => Action::Auth {
+                    subcommand: "login".into(),
+                    provider: rest.first().cloned(),
+                },
+                [cmd, rest @ ..] if cmd == "logout" => {
+                    if let Some(provider) = rest.first().cloned() {
+                        Action::Auth {
+                            subcommand: "logout".into(),
+                            provider: Some(provider),
+                        }
+                    } else {
+                        return Err("auth logout requires a provider".to_string());
+                    }
+                }
+                [other, ..] => {
+                    return Err(format!(
+                        "unknown auth subcommand '{}' (status|login|logout)",
+                        other
+                    ));
+                }
+            };
         } else if init_mode {
             cli.action = Action::Init;
         } else if run_mode {
@@ -357,6 +408,9 @@ USAGE:
     termx sessions                  list saved sessions
     termx sessions export <ID> [F]  export a session as markdown
     termx sessions delete <ID>      delete a saved session
+    termx auth [status]             show configured provider auth status
+    termx auth login [PROVIDER]     store credentials for a provider
+    termx auth logout <PROVIDER>    remove stored credentials for a provider
     termx init                      create an AGENTS.md
 
 OPTIONS:
@@ -367,6 +421,10 @@ OPTIONS:
     -r, -s, --resume <ID>           resume a session by id / prefix / latest
         --fork                      fork the resumed session under a new id
     -m, --model <MODEL>             override the model
+        --provider <NAME>           select a built-in provider preset
+        --use-opencode-auth         reuse OpenCode CLI auth.json credentials
+    -w, --worktree                  run inside an isolated git worktree
+        --no-lsp                    disable lazy LSP diagnostics and navigation
         --profile <NAME>            select a named profile from config
         --reasoning <LEVEL>         set reasoning effort (off|low|medium|high)
         --no-cache                  disable prompt caching
@@ -381,7 +439,7 @@ OPTIONS:
         --format <FORMAT>           text | json | stream-json
         --config <PATH>             extra config file
     -a, --trust                     load project config and project MCP servers
-        --codemode                  enable in-process nucage MCP Code Mode (--no-codemode)
+        --codemode                  enable in-process nucage Code Mode (default on; --no-codemode to disable)
         --allow-host <HOST>         allow read-only `http get` to HOST in Code Mode (repeatable)
         --preset <NAME>             load built-in REST API preset in Code Mode (repeatable)
         --http-cache-ttl <SECS>     cache HTTP GET responses in Code Mode for SECS seconds
@@ -542,6 +600,65 @@ mod tests {
 
         assert!(Cli::parse_from(vec!["--profile".into()]).is_err());
         assert!(Cli::parse_from(vec!["--reasoning".into()]).is_err());
+    }
+
+    #[test]
+    fn auth_subcommands_and_new_flags() {
+        assert_eq!(
+            parse(&["auth"]).action,
+            Action::Auth {
+                subcommand: "status".into(),
+                provider: None,
+            }
+        );
+        assert_eq!(
+            parse(&["auth", "status"]).action,
+            Action::Auth {
+                subcommand: "status".into(),
+                provider: None,
+            }
+        );
+        assert_eq!(
+            parse(&["auth", "login"]).action,
+            Action::Auth {
+                subcommand: "login".into(),
+                provider: None,
+            }
+        );
+        assert_eq!(
+            parse(&["auth", "login", "opencode-go"]).action,
+            Action::Auth {
+                subcommand: "login".into(),
+                provider: Some("opencode-go".into()),
+            }
+        );
+        assert_eq!(
+            parse(&["auth", "logout", "opencode-go"]).action,
+            Action::Auth {
+                subcommand: "logout".into(),
+                provider: Some("opencode-go".into()),
+            }
+        );
+        assert!(Cli::parse_from(vec!["auth".into(), "logout".into()]).is_err());
+
+        let cli = parse(&[
+            "--provider",
+            "opencode-go",
+            "--use-opencode-auth",
+            "--worktree",
+            "--no-lsp",
+        ]);
+        assert_eq!(cli.provider.as_deref(), Some("opencode-go"));
+        assert!(cli.use_opencode_auth);
+        assert!(cli.worktree);
+        assert!(cli.no_lsp);
+
+        let cli = parse(&["--provider=anthropic", "-w"]);
+        assert_eq!(cli.provider.as_deref(), Some("anthropic"));
+        assert!(cli.worktree);
+
+        let cli = parse(&["run", "fix", "auth", "bug"]);
+        assert_eq!(cli.action, Action::Run("fix auth bug".into()));
     }
 
     #[test]

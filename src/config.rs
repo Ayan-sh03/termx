@@ -21,6 +21,12 @@ pub struct Config {
     pub api: Option<String>,
     /// Optional API key (prefer env). Project config is trust-gated.
     pub api_key: Option<String>,
+    /// Built-in provider preset (e.g. "opencode-go", "opencode-zen", "anthropic", "openai", "openrouter", "ollama").
+    pub provider: Option<String>,
+    /// Optional credential source ("opencode" to opt into reusing OpenCode CLI auth.json).
+    pub auth_source: Option<String>,
+    /// Enable lazy LSP diagnostics & code intelligence (default true).
+    pub lsp: Option<bool>,
     /// Named provider/model profile to activate by default.
     pub profile: Option<String>,
     /// Named provider/model profiles.
@@ -59,6 +65,7 @@ pub struct Config {
 #[serde(default)]
 pub struct ProfileConfig {
     pub model: String,
+    pub provider: Option<String>,
     pub base_url: Option<String>,
     pub api: Option<String>,
     pub api_key: Option<String>,
@@ -236,6 +243,10 @@ impl Config {
         self.tools.include_legacy.unwrap_or(false)
     }
 
+    pub fn lsp_enabled(&self) -> bool {
+        self.lsp.unwrap_or(true)
+    }
+
     pub fn compact_threshold_tokens(&self) -> Option<u64> {
         self.compact_threshold_tokens
             .or_else(|| self.context_window.map(|w| (w * 80) / 100))
@@ -267,6 +278,11 @@ impl Config {
             .ok_or_else(|| anyhow::anyhow!("unknown profile '{}'", profile_name))?;
 
         let env_non_empty = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
+        let preset = profile
+            .provider
+            .as_deref()
+            .or(self.provider.as_deref())
+            .and_then(crate::providers::resolve_preset);
 
         let api_hint = profile
             .api
@@ -286,16 +302,18 @@ impl Config {
             .filter(|v| !v.trim().is_empty())
             .or_else(|| self.base_url.as_deref().filter(|v| !v.trim().is_empty()));
 
-        let api = requested_api.unwrap_or_else(|| {
-            let candidate_base = configured_base.map(str::to_string).or_else(|| {
-                env_non_empty("OPENAI_BASE_URL").or_else(|| env_non_empty("ANTHROPIC_BASE_URL"))
+        let api = requested_api
+            .or_else(|| preset.as_ref().map(|p| p.api))
+            .unwrap_or_else(|| {
+                let candidate_base = configured_base.map(str::to_string).or_else(|| {
+                    env_non_empty("OPENAI_BASE_URL").or_else(|| env_non_empty("ANTHROPIC_BASE_URL"))
+                });
+                if candidate_base.is_some_and(|u| u.to_lowercase().contains("anthropic")) {
+                    crate::llm_client::ApiFlavor::Messages
+                } else {
+                    crate::llm_client::ApiFlavor::Chat
+                }
             });
-            if candidate_base.is_some_and(|u| u.to_lowercase().contains("anthropic")) {
-                crate::llm_client::ApiFlavor::Messages
-            } else {
-                crate::llm_client::ApiFlavor::Chat
-            }
-        });
 
         let env_base = match api {
             crate::llm_client::ApiFlavor::Messages => env_non_empty("ANTHROPIC_BASE_URL"),
@@ -303,8 +321,16 @@ impl Config {
                 env_non_empty("OPENAI_BASE_URL")
             }
         };
+        let preset_base = preset.as_ref().map(|p| {
+            if p.id == "opencode-go" {
+                crate::providers::opencode_go_base_url()
+            } else {
+                p.base_url.to_string()
+            }
+        });
         let base_url = configured_base
             .map(str::to_string)
+            .or(preset_base)
             .or(env_base)
             .unwrap_or_else(|| api.default_base_url().to_string());
 
@@ -319,6 +345,19 @@ impl Config {
             .as_deref()
             .and_then(env_non_empty)
             .or_else(|| profile.api_key.clone().filter(|v| !v.is_empty()))
+            .or_else(|| {
+                preset.as_ref().and_then(|p| {
+                    p.env_keys
+                        .iter()
+                        .find_map(|key| env_non_empty(key))
+                        .or_else(|| crate::providers::AuthStore::load().token(p.id))
+                        .or_else(|| {
+                            (self.auth_source.as_deref() == Some("opencode"))
+                                .then(|| crate::providers::read_opencode_cli_token(p.id))
+                                .flatten()
+                        })
+                })
+            })
             .or_else(|| env_non_empty(provider_key_env))
             .or_else(|| env_non_empty("TERMX_API_KEY"))
             .or_else(|| self.api_key.clone())
@@ -330,6 +369,7 @@ impl Config {
             self.model
                 .clone()
                 .filter(|v| !v.trim().is_empty())
+                .or_else(|| preset.as_ref().map(|p| p.default_model.to_string()))
                 .unwrap_or_else(|| api.default_model().to_string())
         };
 
@@ -541,19 +581,23 @@ pub fn default_system_prompt() -> String {
 - If you are blocked, say exactly what you need instead of guessing.
 
 ## Tools
-- list_dir / glob: discover files.
-- read_file: read files (line ranges supported).
-- grep: find code.
-- write_file / edit_file / insert_in_file: modify files. Read a file before
-  editing it.
+- search_tools / execute_nu (nucage): first-class in-process Nushell sandbox
+  for structured, multi-step pipelines over `repo files/grep/read/outline`,
+  `git status/log/diff`, `lsp diagnostics/symbols/definition/references/hover`,
+  and external MCP/API queries. Store reusable large outputs in `$cache`
+  (`cache set`/`cache get`).
+- glob / read_file / grep: direct file discovery, reading (line ranges
+  supported), and code search.
+- write_file / edit_file / apply_patch: modify files. Read a file before
+  editing it. Edits automatically report LSP diagnostics when available.
+- lsp: direct diagnostics, definition, references, hover, and document symbols.
 - bash: run commands (timeouts, destructive commands blocked).
 - webfetch: fetch a URL when documentation is needed.
 - websearch: search the web when you do not know the URL.
-- apply_patch: apply multi-file patches in one call.
 - skill: load a project skill's full instructions.
 - todowrite: maintain the task checklist.
 - task: delegate focused research or implementation to a subagent.
-- ask_orackle: ask a read-only expert for a second opinion when stuck.
+- oracle: ask a read-only expert for a second opinion when stuck.
 
 ## Style
 Be concise. Explain what you changed and why. Show the important command output

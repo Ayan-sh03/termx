@@ -15,6 +15,8 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "task",
     "skill",
     "websearch",
+    "lsp",
+    "oracle",
     "ask_orackle",
     "ask_user",
     "search_tools",

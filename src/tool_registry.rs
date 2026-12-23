@@ -1,7 +1,13 @@
 use serde_json::{Value, json};
 
 /// Legacy tool alias names hidden from default model schemas to save tokens.
-pub const LEGACY_TOOLS: &[&str] = &["search_in_files", "run_shell"];
+pub const LEGACY_TOOLS: &[&str] = &[
+    "search_in_files",
+    "run_shell",
+    "list_dir",
+    "insert_in_file",
+    "ask_orackle",
+];
 
 #[derive(Clone)]
 pub struct ToolRegistry {
@@ -236,7 +242,8 @@ impl ToolRegistry {
                         "properties": {
                             "description": {"type": "string", "description": "Short 3-5 word task label"},
                             "prompt": {"type": "string", "description": "Complete instructions and context for the subagent"},
-                            "subagent_type": {"type": "string", "description": "general, explore, plan, or a custom agent id from .termx/agents"}
+                            "subagent_type": {"type": "string", "description": "general, explore, plan, or a custom agent id from .termx/agents"},
+                            "isolation": {"type": "string", "enum": ["none", "worktree"], "description": "Use 'worktree' to run the subagent in an isolated git worktree"}
                         },
                         "required": ["description", "prompt"]
                     }
@@ -300,6 +307,41 @@ impl ToolRegistry {
                         "properties": {
                             "query": {"type": "string", "description": "Search query"},
                             "max_results": {"type": "integer", "description": "Maximum results (default 8)"}
+                        },
+                        "required": ["query"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "lsp",
+                    "description": "Code intelligence via LSP (diagnostics, definition, references, hover, symbols). Falls back to fast outline for symbols.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["diagnostics", "definition", "references", "hover", "symbols"],
+                                "description": "LSP query to run"
+                            },
+                            "path": {"type": "string", "description": "File path (optional for diagnostics)"},
+                            "line": {"type": "integer", "description": "1-based line number (for definition/references/hover)"},
+                            "col": {"type": "integer", "description": "1-based column number (for definition/references/hover)"}
+                        },
+                        "required": ["action"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "oracle",
+                    "description": "Ask a read-only expert agent for a second opinion when stuck. Provide deep context; it cannot read files itself.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Detailed description of the problem"}
                         },
                         "required": ["query"]
                     }

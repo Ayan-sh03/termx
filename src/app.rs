@@ -30,6 +30,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "/cls",
     "/new",
     "/model",
+    "/models",
     "/sessions",
     "/resume",
     "/compact",
@@ -45,6 +46,9 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "/agents",
     "/fork",
     "/mcp",
+    "/nucage",
+    "/lsp",
+    "/worktree",
     "/todos",
     "/cost",
     "/title",
@@ -70,6 +74,11 @@ pub struct App {
     base_mode: PermissionMode,
     system_prompt: String,
     mcp: Option<Arc<Mutex<McpManager>>>,
+    lsp: Option<Arc<Mutex<crate::lsp::LspManager>>>,
+    worktree: Option<crate::worktree::Worktree>,
+    base_url: String,
+    api_key: String,
+    active_provider: Option<String>,
     active_profile: Option<String>,
     context_window: Option<u64>,
 }
@@ -116,7 +125,33 @@ impl App {
             None => None,
         };
         let env_key = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-        let env_base = match requested_api {
+        let explicit_provider = cli
+            .provider
+            .as_deref()
+            .or_else(|| profile.and_then(|p| p.provider.as_deref()))
+            .or(config.provider.as_deref());
+        let auto_opencode = explicit_provider.is_none()
+            && env_key("OPENCODE_API_KEY").is_some()
+            && env_key("OPENAI_API_KEY").is_none()
+            && env_key("ANTHROPIC_API_KEY").is_none();
+        let provider_name = explicit_provider.or(if auto_opencode {
+            Some("opencode-go")
+        } else {
+            None
+        });
+        let preset = provider_name.and_then(crate::providers::resolve_preset);
+        let active_provider = preset
+            .as_ref()
+            .map(|p| p.id.to_string())
+            .or_else(|| provider_name.map(String::from));
+        let preset_base_url = preset.as_ref().map(|p| {
+            if p.id == "opencode-go" {
+                crate::providers::opencode_go_base_url()
+            } else {
+                p.base_url.to_string()
+            }
+        });
+        let env_base = match requested_api.or_else(|| preset.as_ref().map(|p| p.api)) {
             Some(crate::llm_client::ApiFlavor::Messages) => {
                 env_key("ANTHROPIC_BASE_URL").or_else(|| env_key("OPENAI_BASE_URL"))
             }
@@ -126,6 +161,7 @@ impl App {
         let base_url = env_base
             .or_else(|| profile.and_then(|p| p.base_url.clone()))
             .or_else(|| config.base_url.clone())
+            .or(preset_base_url)
             .unwrap_or_else(|| {
                 let anthropic_only = std::env::var("ANTHROPIC_API_KEY").is_ok()
                     && std::env::var("OPENAI_API_KEY").is_err();
@@ -138,29 +174,52 @@ impl App {
                     .default_base_url()
                     .to_string()
             });
-        let api = requested_api.unwrap_or_else(|| {
-            let anthropic_base = base_url.to_lowercase().contains("anthropic");
-            let anthropic_only = std::env::var("ANTHROPIC_API_KEY").is_ok()
-                && std::env::var("OPENAI_API_KEY").is_err();
-            if anthropic_base || anthropic_only {
-                crate::llm_client::ApiFlavor::Messages
-            } else {
-                crate::llm_client::ApiFlavor::Chat
-            }
-        });
+        let api = requested_api
+            .or_else(|| preset.as_ref().map(|p| p.api))
+            .unwrap_or_else(|| {
+                let anthropic_base = base_url.to_lowercase().contains("anthropic");
+                let anthropic_only = std::env::var("ANTHROPIC_API_KEY").is_ok()
+                    && std::env::var("OPENAI_API_KEY").is_err();
+                if anthropic_base || anthropic_only {
+                    crate::llm_client::ApiFlavor::Messages
+                } else {
+                    crate::llm_client::ApiFlavor::Chat
+                }
+            });
         let profile_api_key = profile
             .and_then(|p| p.api_key_env.as_deref())
             .and_then(env_key)
             .or_else(|| profile.and_then(|p| p.api_key.clone()));
-        let api_key = profile_api_key
-            .or_else(|| match api {
+        let use_opencode_auth =
+            cli.use_opencode_auth || config.auth_source.as_deref() == Some("opencode");
+        let preset_api_key = preset.as_ref().and_then(|p| {
+            p.env_keys
+                .iter()
+                .find_map(|key| env_key(key))
+                .or_else(|| crate::providers::AuthStore::load().token(p.id))
+                .or_else(|| {
+                    if use_opencode_auth {
+                        crate::providers::read_opencode_cli_token(p.id)
+                    } else {
+                        None
+                    }
+                })
+        });
+        let fallback_env_key = if preset.is_some() {
+            None
+        } else {
+            match api {
                 crate::llm_client::ApiFlavor::Messages => {
                     env_key("ANTHROPIC_API_KEY").or_else(|| env_key("OPENAI_API_KEY"))
                 }
                 crate::llm_client::ApiFlavor::Chat | crate::llm_client::ApiFlavor::Responses => {
                     env_key("OPENAI_API_KEY")
                 }
-            })
+            }
+        };
+        let api_key = profile_api_key
+            .or(preset_api_key)
+            .or(fallback_env_key)
             .or_else(|| env_key("TERMX_API_KEY"))
             .or_else(|| config.api_key.clone())
             .unwrap_or_default();
@@ -222,28 +281,57 @@ impl App {
         let model = requested_model
             .clone()
             .or_else(|| session.model.clone())
+            .or_else(|| preset.as_ref().map(|p| p.default_model.to_string()))
             .unwrap_or_else(|| api.default_model().to_string());
         session.set_model(Some(&model));
 
+        let wants_mcp = matches!(&cli.action, Action::Interactive | Action::Run(_));
+        let worktree = if cli.worktree && wants_mcp {
+            let label = cli.title.as_deref().unwrap_or("session");
+            let wt = crate::worktree::Worktree::create(&loaded.project_root, label)
+                .map_err(|e| anyhow!("failed to create worktree: {}", e))?;
+            std::env::set_current_dir(&wt.path)
+                .with_context(|| format!("failed to enter worktree {}", wt.path.display()))?;
+            if interactive {
+                ui::info(format!(
+                    "worktree: {} (branch {})",
+                    wt.path.display(),
+                    wt.branch
+                ));
+            }
+            Some(wt)
+        } else {
+            None
+        };
+        let active_root = worktree
+            .as_ref()
+            .map(|wt| wt.path.clone())
+            .unwrap_or_else(|| project_root.clone());
+
         let system_prompt = config::build_system_prompt(
             &config,
-            &project_root,
+            &active_root,
             cli.append_system_prompt.as_deref(),
         )?;
         refresh_system_prompt(&mut session, &system_prompt);
 
-        let wants_mcp = matches!(&cli.action, Action::Interactive | Action::Run(_));
+        let lsp_mgr = Arc::new(Mutex::new(crate::lsp::LspManager::new(active_root.clone())));
+        let lsp = if !cli.no_lsp && config.lsp_enabled() {
+            Some(lsp_mgr.clone())
+        } else {
+            None
+        };
+
         let mut allow_hosts = config.mcp.allow_hosts.clone();
         allow_hosts.extend(cli.allow_hosts.iter().cloned());
         let mut presets = config.mcp.presets.clone();
         presets.extend(cli.presets.iter().cloned());
         let http_cache_ttl_secs = cli.http_cache_ttl.or(config.mcp.http_cache_ttl_secs);
-        let implies_codemode = !cli.allow_hosts.is_empty() || !cli.presets.is_empty();
         let codemode = cli
             .codemode
             .or_else(|| parse_env_bool("TERMX_CODEMODE"))
             .or(config.mcp.codemode)
-            .unwrap_or(implies_codemode);
+            .unwrap_or(true);
         let codemode_opts = CodeModeOptions {
             enabled: codemode,
             allow_hosts,
@@ -252,20 +340,30 @@ impl App {
             allow_private_net: cli.allow_private_net,
         };
         let mcp_manager = if wants_mcp {
-            McpManager::start_with_codemode(
-                &loaded.project_root,
+            let mgr = McpManager::start_with_native(
+                &active_root,
                 loaded.project_trusted,
                 codemode_opts,
-            )
+                lsp_mgr.clone(),
+            );
+            if !cli.ephemeral {
+                let cache_path = session_cache_path(&session.id);
+                let restored = mgr.load_session_cache(&cache_path);
+                if cli.verbose && restored > 0 {
+                    eprintln!("termx: restored {} nucage $cache key(s)", restored);
+                }
+            }
+            mgr
         } else {
             McpManager::empty()
         };
         if cli.verbose {
             if mcp_manager.is_codemode() {
                 eprintln!(
-                    "termx: mcp codemode=on servers={} upstream_tools={} exposed_tools={} allow_hosts={} errors={}",
+                    "termx: mcp codemode=on servers={} upstream_tools={} native_tools={} exposed_tools={} allow_hosts={} errors={}",
                     mcp_manager.server_count(),
                     mcp_manager.upstream_tool_count(),
+                    mcp_manager.native_tool_count(),
                     mcp_manager.tool_count(),
                     mcp_manager.allowed_hosts().len(),
                     mcp_manager.errors.len()
@@ -363,7 +461,7 @@ impl App {
 
         let llm = crate::llm_client::LlmClient::with_options(
             base_url.clone(),
-            api_key,
+            api_key.clone(),
             model.clone(),
             config.request_timeout_secs.unwrap_or(120),
             config.max_retries.unwrap_or(3),
@@ -401,14 +499,16 @@ impl App {
         let mut agent = Agent::with_real_client(llm, ToolRegistry::new(), options)
             .with_sink(sink)
             .with_cancel(cancel.clone())
-            .with_mcp(mcp.clone());
+            .with_mcp(mcp.clone())
+            .with_lsp(lsp.clone());
         if !cli.ephemeral {
             agent = agent.with_snapshots(snapshots.clone());
         }
 
         if cli.verbose {
             eprintln!(
-                "termx: model={} api={} permission={}{} base_url={}",
+                "termx: provider={} model={} api={} permission={}{} base_url={}",
+                active_provider.as_deref().unwrap_or("auto"),
                 model,
                 api.as_str(),
                 mode.as_str(),
@@ -440,6 +540,11 @@ impl App {
             base_mode,
             system_prompt,
             mcp,
+            lsp,
+            worktree,
+            base_url,
+            api_key,
+            active_provider,
             active_profile,
             context_window,
         })
@@ -477,6 +582,10 @@ impl App {
                 self.generate_agents_md(false).await?;
                 Ok(0)
             }
+            Action::Auth {
+                subcommand,
+                provider,
+            } => self.run_auth(&subcommand, provider.as_deref()).await,
             Action::Help => {
                 println!("{}", crate::cli::help_text());
                 Ok(0)
@@ -562,6 +671,7 @@ impl App {
             let (prompt, images) = self.expand_file_refs(input);
             self.run_prompt(prompt, images).await;
         }
+        self.finish_worktree(false);
         Ok(0)
     }
 
@@ -683,6 +793,11 @@ impl App {
         if let Err(err) = self.store.save(&mut self.session) {
             ui::warn(format!("failed to save session: {}", err));
         }
+        if let Some(mcp) = &self.mcp
+            && let Ok(manager) = mcp.lock()
+        {
+            manager.save_session_cache(&session_cache_path(&self.session.id));
+        }
     }
 
     fn install_session(&mut self, session: Session) {
@@ -697,7 +812,172 @@ impl App {
         if let Some(model) = self.session.model.clone() {
             self.agent.llm().set_model(&model);
         }
+        if !self.ephemeral
+            && let Some(mcp) = &self.mcp
+            && let Ok(manager) = mcp.lock()
+        {
+            let restored = manager.load_session_cache(&session_cache_path(&self.session.id));
+            if self.cli.verbose && restored > 0 {
+                eprintln!("termx: restored {} nucage $cache key(s)", restored);
+            }
+        }
         self.save_session();
+    }
+
+    fn finish_worktree(&self, to_stderr: bool) {
+        let Some(wt) = &self.worktree else {
+            return;
+        };
+        let emit = |msg: String| {
+            if to_stderr {
+                eprintln!("{}", ui::dim(msg));
+            } else {
+                ui::info(msg);
+            }
+        };
+        if wt.has_changes() {
+            emit(format!(
+                "worktree preserved with changes: {} (branch {})",
+                wt.path.display(),
+                wt.branch
+            ));
+        } else {
+            let _ = std::env::set_current_dir(&wt.repo_root);
+            match wt.cleanup(true) {
+                Ok(()) => emit(format!("cleaned up unchanged worktree {}", wt.branch)),
+                Err(err) => ui::warn(format!("failed to clean up worktree: {}", err)),
+            }
+        }
+    }
+
+    async fn run_auth(&self, subcommand: &str, provider: Option<&str>) -> Result<i32> {
+        let mut store = crate::providers::AuthStore::load();
+        match subcommand.trim().to_ascii_lowercase().as_str() {
+            "status" | "" => {
+                println!("{}", ui::bold("stored credentials"));
+                let stored = store.providers();
+                if stored.is_empty() {
+                    println!("  {}", ui::dim("(none)"));
+                } else {
+                    for (id, kind) in stored {
+                        let expired = if store.is_expired(&id) {
+                            format!(" {}", ui::yellow("(expired)"))
+                        } else {
+                            String::new()
+                        };
+                        println!("  {:<16} {}{}", id, ui::dim(kind), expired);
+                    }
+                }
+                println!("{}", ui::bold("providers"));
+                for preset in crate::providers::list_presets() {
+                    let set_env: Vec<&str> = preset
+                        .env_keys
+                        .iter()
+                        .copied()
+                        .filter(|k| std::env::var(k).ok().is_some_and(|v| !v.is_empty()))
+                        .collect();
+                    let env_note = if !preset.requires_key {
+                        ui::dim("no key required")
+                    } else if set_env.is_empty() {
+                        ui::dim("no env key set")
+                    } else {
+                        ui::green(format!("env: {}", set_env.join(", ")))
+                    };
+                    let url = if preset.id == "opencode-go" {
+                        crate::providers::opencode_go_base_url()
+                    } else {
+                        preset.base_url.to_string()
+                    };
+                    println!("  {:<16} {:<38} {}", preset.id, ui::dim(url), env_note);
+                }
+                Ok(0)
+            }
+            "refresh" => {
+                let target = provider.unwrap_or("opencode-go");
+                match store.refresh_if_needed(target).await {
+                    Ok(Some(_)) => {
+                        println!(
+                            "{} refreshed token for {}",
+                            ui::green("ok:"),
+                            ui::bold(target)
+                        );
+                        Ok(0)
+                    }
+                    Ok(None) => {
+                        ui::warn(format!("no stored credential for '{}'", target));
+                        Ok(1)
+                    }
+                    Err(err) => {
+                        ui::error(err.to_string());
+                        Ok(1)
+                    }
+                }
+            }
+            "login" => {
+                let target = provider.unwrap_or("opencode-go");
+                let env_non_empty =
+                    |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+                if let (Some(device_url), Some(token_url), Some(client_id)) = (
+                    env_non_empty("TERMX_OAUTH_DEVICE_URL"),
+                    env_non_empty("TERMX_OAUTH_TOKEN_URL"),
+                    env_non_empty("TERMX_OAUTH_CLIENT_ID"),
+                ) {
+                    let scope = env_non_empty("TERMX_OAUTH_SCOPE").unwrap_or_default();
+                    let cred = crate::providers::device_code_login(
+                        &device_url,
+                        &token_url,
+                        &client_id,
+                        &scope,
+                    )
+                    .await?;
+                    store.set_oauth(target, cred)?;
+                    println!(
+                        "{} saved OAuth credential for {} in {}",
+                        ui::green("ok:"),
+                        ui::bold(target),
+                        crate::providers::AuthStore::default_path().display()
+                    );
+                } else {
+                    print!("Enter API key/token for {}: ", ui::bold(target));
+                    io::stdout().flush().ok();
+                    let mut key = String::new();
+                    io::stdin().read_line(&mut key)?;
+                    let key = key.trim().to_string();
+                    if key.is_empty() {
+                        ui::warn("empty API key; login aborted");
+                        return Ok(1);
+                    }
+                    store.set_api_key(target, key)?;
+                    println!(
+                        "{} saved API key for {} in {}",
+                        ui::green("ok:"),
+                        ui::bold(target),
+                        crate::providers::AuthStore::default_path().display()
+                    );
+                }
+                Ok(0)
+            }
+            "logout" => {
+                let target = provider.unwrap_or("opencode-go");
+                if store.remove(target)? {
+                    println!("{} removed credentials for {}", ui::green("ok:"), target);
+                } else {
+                    println!(
+                        "{} no stored credentials found for {}",
+                        ui::dim("info:"),
+                        target
+                    );
+                }
+                Ok(0)
+            }
+            other => {
+                ui::warn(format!(
+                    "unknown auth subcommand '{}' (status|login|logout)",
+                    other
+                ));
+                Ok(1)
+            }
+        }
     }
 
     // -------------------------------- commands -------------------------------
@@ -789,6 +1069,90 @@ impl App {
                     self.session.set_model(Some(args));
                     self.save_session();
                     println!("model: {}", ui::bold(args));
+                }
+            }
+            "models" => match crate::providers::fetch_models(&self.base_url, &self.api_key).await {
+                Ok(models) => {
+                    let filter = args.to_lowercase();
+                    let matched: Vec<_> = models
+                        .into_iter()
+                        .filter(|m| filter.is_empty() || m.id.to_lowercase().contains(&filter))
+                        .collect();
+                    if matched.is_empty() {
+                        println!("{}", ui::dim("no matching models"));
+                    } else {
+                        let total = matched.len();
+                        for model in matched.iter().take(40) {
+                            match model.owned_by.as_deref() {
+                                Some(owner) if !owner.is_empty() => {
+                                    println!("  {}  {}", model.id, ui::dim(owner));
+                                }
+                                _ => println!("  {}", model.id),
+                            }
+                        }
+                        if total > 40 {
+                            println!(
+                                "{}",
+                                ui::dim(format!(
+                                    "  … ({} more; pass a filter to narrow)",
+                                    total - 40
+                                ))
+                            );
+                        }
+                        println!("{}", ui::dim("use /model <id> to switch"));
+                    }
+                }
+                Err(err) => ui::error(format!("failed to fetch models: {}", err)),
+            },
+            "lsp" => match &self.lsp {
+                Some(lsp) => match lsp.lock() {
+                    Ok(manager) => {
+                        println!("{}", ui::bold("LSP servers"));
+                        for status in manager.status() {
+                            let state = match status.state.as_str() {
+                                "running" => ui::green(&status.state),
+                                "available" => ui::cyan(&status.state),
+                                _ => ui::dim(&status.state),
+                            };
+                            println!(
+                                "  {:<12} {:<28} {}  {} diag(s)",
+                                status.language,
+                                ui::dim(&status.command),
+                                state,
+                                status.diagnostics
+                            );
+                        }
+                    }
+                    Err(_) => ui::error("LSP manager lock poisoned"),
+                },
+                None => println!("{}", ui::dim("LSP disabled (--no-lsp)")),
+            },
+            "worktree" | "wt" => {
+                if let Some(wt) = &self.worktree {
+                    println!("{}", ui::bold("active session worktree"));
+                    println!("  path:    {}", wt.path.display());
+                    println!("  branch:  {}", wt.branch);
+                    println!("  changes: {}", if wt.has_changes() { "yes" } else { "no" });
+                } else {
+                    println!("{}", ui::dim("no active session worktree (--worktree)"));
+                }
+                let list = crate::worktree::list_worktrees(&self.loaded.project_root);
+                if !list.is_empty() {
+                    println!("{}", ui::bold("worktrees"));
+                    for info in list {
+                        let branch = if info.branch.is_empty() {
+                            "(detached)"
+                        } else {
+                            info.branch.as_str()
+                        };
+                        let short_head = &info.head[..info.head.len().min(8)];
+                        println!(
+                            "  {:<28} {}  {}",
+                            branch,
+                            ui::dim(short_head),
+                            ui::dim(info.path.display().to_string())
+                        );
+                    }
                 }
             }
             "sessions" => print_sessions(&self.store, Some(&self.session.id)),
@@ -1178,15 +1542,16 @@ impl App {
                     }
                 }
             }
-            "mcp" => match &self.mcp {
+            "mcp" | "nucage" => match &self.mcp {
                 Some(mcp) => match mcp.lock() {
                     Ok(manager) => {
                         if manager.is_codemode() {
                             println!(
-                                "{} {} server(s), {} upstream tool(s) -> {} meta-tool(s) [codemode: on (nucage in-process)]",
-                                ui::dim("MCP:"),
+                                "{} {} server(s), {} upstream tool(s), {} native tool(s) -> {} meta-tool(s) [codemode: on (nucage in-process)]",
+                                ui::dim("MCP/nucage:"),
                                 manager.server_count(),
                                 manager.upstream_tool_count(),
+                                manager.native_tool_count(),
                                 manager.tool_count()
                             );
                             if let Some(stats) = manager.sandbox_stats() {
@@ -1371,6 +1736,9 @@ impl App {
             ui::dim("title"),
             self.session.title.as_deref().unwrap_or("(untitled)")
         );
+        if let Some(provider) = &self.active_provider {
+            println!("{} {}", ui::dim("provider"), provider);
+        }
         println!("{} {}", ui::dim("model"), self.agent.llm().model());
         println!("{} {}", ui::dim("cwd"), self.loaded.project_root.display());
         println!("{} {}", ui::dim("messages"), self.session.messages.len());
@@ -1460,6 +1828,7 @@ impl App {
         self.save_session();
 
         let format = self.cli.output_format;
+        self.finish_worktree(format != OutputFormat::Text);
         match result {
             Ok(text) => {
                 match format {
@@ -1804,6 +2173,12 @@ pub fn stream_json_sink() -> EventSink {
             println!("{}", line);
         }
     })
+}
+
+fn session_cache_path(session_id: &str) -> PathBuf {
+    crate::session::home_dir()
+        .join("sessions")
+        .join(format!("{}.nucage", session_id))
 }
 
 fn history_path() -> PathBuf {

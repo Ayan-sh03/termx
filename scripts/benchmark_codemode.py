@@ -939,10 +939,10 @@ def main():
         }
         (work_ent / ".mcp.json").write_text(json.dumps(ent_mcp_json, indent=2), encoding="utf-8")
 
-        # 1a. Direct MCP (default codemode=false)
+        # 1a. Direct MCP (--no-codemode baseline)
         openai_state.reset()
         proc_direct, events_direct, wall_direct_ms = run_termx(
-            work_ent, home_ent, openai_port, ["--trust", "--yolo"], prompt="SCENARIO_DIRECT_BENCH"
+            work_ent, home_ent, openai_port, ["--trust", "--yolo", "--no-codemode"], prompt="SCENARIO_DIRECT_BENCH"
         )
         assert proc_direct.returncode == 0, f"Direct MCP failed: {proc_direct.stderr}"
         reqs_direct = openai_state.snapshot()
@@ -1126,7 +1126,7 @@ def main():
             work_mock,
             home_mock,
             openai_port,
-            ["--trust", "--yolo"],
+            ["--trust", "--yolo", "--no-codemode"],
             prompt="SCENARIO_NATIVE_REGRESSION",
         )
         assert proc_native.returncode == 0, f"Native MCP failed: {proc_native.stderr}"
@@ -1136,12 +1136,12 @@ def main():
         native_final = [e for e in events_native if e.get("type") == "result"][-1]["result"]
         assert "NATIVE_MCP_OK:echo: hello-mcp" in native_final
 
-        # Interactive /mcp in normal mode
+        # Interactive /mcp in normal (direct MCP) mode
         proc_mcp_normal, _, _ = run_termx(
             work_mock,
             home_mock,
             openai_port,
-            ["--trust", "-i", "--no-banner", "--no-color"],
+            ["--trust", "--no-codemode", "-i", "--no-banner", "--no-color"],
             stdin_text="/mcp\n/exit\n",
         )
         assert proc_mcp_normal.returncode == 0, f"/mcp normal failed: {proc_mcp_normal.stderr}"
@@ -1160,7 +1160,7 @@ def main():
         assert proc_mcp_cm.returncode == 0, f"/mcp codemode failed: {proc_mcp_cm.stderr}"
         mcp_cm_out = proc_mcp_cm.stdout + proc_mcp_cm.stderr
         assert "codemode: on (nucage in-process)" in mcp_cm_out, f"/mcp codemode missing header: {mcp_cm_out}"
-        assert "60 upstream tool(s) -> 2 meta-tool(s)" in mcp_cm_out, f"/mcp codemode missing tool counts: {mcp_cm_out}"
+        assert "60 upstream tool(s), 12 native tool(s) -> 2 meta-tool(s)" in mcp_cm_out, f"/mcp codemode missing tool counts: {mcp_cm_out}"
         assert "sandbox: execs=" in mcp_cm_out and "cache_hits=" in mcp_cm_out, f"/mcp codemode missing stats: {mcp_cm_out}"
         assert "search_tools" in mcp_cm_out and "execute_nu" in mcp_cm_out, f"/mcp codemode missing meta-tool names: {mcp_cm_out}"
 
@@ -1224,7 +1224,7 @@ def main():
         )
         assert proc_res_mcp.returncode == 0
         res_out = proc_res_mcp.stdout + proc_res_mcp.stderr
-        assert "1 server(s), 1 upstream tool(s) -> 2 meta-tool(s)" in res_out, f"Resilient /mcp bad count: {res_out}"
+        assert "1 server(s), 1 upstream tool(s), 12 native tool(s) -> 2 meta-tool(s)" in res_out, f"Resilient /mcp bad count: {res_out}"
         assert "broken:" in res_out, f"Resilient /mcp missing broken server error: {res_out}"
 
         # =====================================================================

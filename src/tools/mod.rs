@@ -67,6 +67,7 @@ pub struct ToolContext {
     pub llm: Option<Arc<dyn LlmClientTrait + Send + Sync>>,
     pub role_llms: HashMap<String, Arc<dyn LlmClientTrait + Send + Sync>>,
     pub mcp: Option<Arc<std::sync::Mutex<McpManager>>>,
+    pub lsp: Option<Arc<std::sync::Mutex<crate::lsp::LspManager>>>,
     pub sink: Option<crate::agent::EventSink>,
     pub stream_bash: bool,
     pub max_steps: usize,
@@ -170,7 +171,10 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             match enforce_read_before_write(path, ctx) {
-                Ok(()) => from_result(write_file(path, content)),
+                Ok(()) => {
+                    let outcome = from_result(write_file(path, content));
+                    append_lsp_diagnostics(outcome, &[path.to_string()], ctx)
+                }
                 Err(err) => ToolOutcome::error(err),
             }
         }
@@ -183,7 +187,10 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             match enforce_read_before_write(path, ctx) {
-                Ok(()) => from_result(edit_file_with(path, old_str, new_str, replace_all)),
+                Ok(()) => {
+                    let outcome = from_result(edit_file_with(path, old_str, new_str, replace_all));
+                    append_lsp_diagnostics(outcome, &[path.to_string()], ctx)
+                }
                 Err(err) => ToolOutcome::error(err),
             }
         }
@@ -196,7 +203,10 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
                 .and_then(|v| v.as_str())
                 .unwrap_or("after");
             match enforce_read_before_write(path, ctx) {
-                Ok(()) => from_result(insert_in_file(path, anchor, content, position)),
+                Ok(()) => {
+                    let outcome = from_result(insert_in_file(path, anchor, content, position));
+                    append_lsp_diagnostics(outcome, &[path.to_string()], ctx)
+                }
                 Err(err) => ToolOutcome::error(err),
             }
         }
@@ -275,12 +285,12 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
             if patch.trim().is_empty() {
                 ToolOutcome::error("apply_patch requires patch text")
             } else {
+                let paths = affected_paths(patch);
                 let mut blocked: Option<String> = None;
-                for path in affected_paths(patch) {
-                    if Path::new(&path).exists() {
-                        let normalized = normalize_path(&path);
-                        if !ctx.read_files.contains(&normalized) && !ctx.read_files.contains(&path)
-                        {
+                for path in &paths {
+                    if Path::new(path).exists() {
+                        let normalized = normalize_path(path);
+                        if !ctx.read_files.contains(&normalized) && !ctx.read_files.contains(path) {
                             blocked = Some(format!(
                                 "Policy: read '{}' before patching it. Call read_file first.",
                                 path
@@ -288,7 +298,7 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
                             break;
                         }
                         if let Some(recorded) = ctx.read_stamps.get(&normalized)
-                            && let Some(current) = file_stamp(&path)
+                            && let Some(current) = file_stamp(path)
                             && current != *recorded
                         {
                             blocked = Some(format!(
@@ -301,7 +311,10 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
                 }
                 match blocked {
                     Some(err) => ToolOutcome::error(err),
-                    None => from_result(apply_patch(patch)),
+                    None => {
+                        let outcome = from_result(apply_patch(patch));
+                        append_lsp_diagnostics(outcome, &paths, ctx)
+                    }
                 }
             }
         }
@@ -322,7 +335,8 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
         "todoread" => ToolOutcome::ok(format_todos(&ctx.todos)),
         "task" => task::run(args, ctx).await,
         "ask_user" => ask_user(args, ctx).await,
-        "ask_orackle" => {
+        "lsp" => execute_lsp(args, ctx),
+        "oracle" | "ask_orackle" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let oracle_llm = ctx
                 .role_llms
@@ -335,6 +349,153 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
         "execute_nu" => execute_codemode_nu(args, ctx).await,
         other => ToolOutcome::error(format!("unknown tool '{}'", other)),
     }
+}
+
+fn execute_lsp(args: &Value, ctx: &ToolContext) -> ToolOutcome {
+    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let path_opt = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.trim().is_empty());
+
+    match action {
+        "diagnostics" => {
+            let Some(lsp) = &ctx.lsp else {
+                return ToolOutcome::ok("No diagnostics.");
+            };
+            let Ok(mut mgr) = lsp.lock() else {
+                return ToolOutcome::error("LSP manager lock poisoned");
+            };
+            let diags = mgr.diagnostics(path_opt.map(Path::new));
+            if diags.is_empty() {
+                ToolOutcome::ok("No diagnostics.")
+            } else {
+                ToolOutcome::ok(crate::lsp::format_diagnostics(&diags))
+            }
+        }
+        "symbols" => {
+            let Some(path_str) = path_opt else {
+                return ToolOutcome::error("lsp symbols requires a 'path'");
+            };
+            let path = Path::new(path_str);
+            if let Some(lsp) = &ctx.lsp
+                && let Ok(mut mgr) = lsp.lock()
+                && let Ok(symbols) = mgr.document_symbols(path)
+                && !symbols.is_empty()
+            {
+                let lines: Vec<String> = symbols
+                    .iter()
+                    .map(|s| match &s.detail {
+                        Some(detail) if !detail.is_empty() => {
+                            format!("{:>4}: {:<10} {} ({})", s.line, s.kind, s.name, detail)
+                        }
+                        _ => format!("{:>4}: {:<10} {}", s.line, s.kind, s.name),
+                    })
+                    .collect();
+                return ToolOutcome::ok(lines.join("\n"));
+            }
+            match crate::outline::outline_file(path) {
+                Ok(symbols) => ToolOutcome::ok(crate::outline::format_outline(&symbols)),
+                Err(err) => ToolOutcome::error(err),
+            }
+        }
+        "definition" | "references" => {
+            let Some(path_str) = path_opt else {
+                return ToolOutcome::error(format!("lsp {} requires a 'path'", action));
+            };
+            let (line, col) = match parse_lsp_pos(args, action) {
+                Ok(pos) => pos,
+                Err(err) => return ToolOutcome::error(err),
+            };
+            let Some(lsp) = &ctx.lsp else {
+                return ToolOutcome::error("LSP is not available in this session");
+            };
+            let Ok(mut mgr) = lsp.lock() else {
+                return ToolOutcome::error("LSP manager lock poisoned");
+            };
+            let result = if action == "definition" {
+                mgr.definition(Path::new(path_str), line, col)
+            } else {
+                mgr.references(Path::new(path_str), line, col)
+            };
+            match result {
+                Ok(locs) if locs.is_empty() => ToolOutcome::ok("No results."),
+                Ok(locs) => ToolOutcome::ok(
+                    locs.iter()
+                        .map(|loc| format!("{}:{}:{}", loc.file, loc.line, loc.col))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                Err(err) => ToolOutcome::error(err),
+            }
+        }
+        "hover" => {
+            let Some(path_str) = path_opt else {
+                return ToolOutcome::error("lsp hover requires a 'path'");
+            };
+            let (line, col) = match parse_lsp_pos(args, action) {
+                Ok(pos) => pos,
+                Err(err) => return ToolOutcome::error(err),
+            };
+            let Some(lsp) = &ctx.lsp else {
+                return ToolOutcome::error("LSP is not available in this session");
+            };
+            let Ok(mut mgr) = lsp.lock() else {
+                return ToolOutcome::error("LSP manager lock poisoned");
+            };
+            match mgr.hover(Path::new(path_str), line, col) {
+                Ok(Some(text)) if !text.trim().is_empty() => ToolOutcome::ok(text),
+                Ok(_) => ToolOutcome::ok("No hover info."),
+                Err(err) => ToolOutcome::error(err),
+            }
+        }
+        other => ToolOutcome::error(format!("unknown lsp action '{}'", other)),
+    }
+}
+
+fn parse_lsp_pos(args: &Value, action: &str) -> Result<(u32, u32), String> {
+    let line = args
+        .get("line")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("lsp {} requires a positive 'line'", action))?;
+    let col = args
+        .get("col")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("lsp {} requires a positive 'col'", action))?;
+    Ok((line, col))
+}
+
+fn append_lsp_diagnostics(
+    mut outcome: ToolOutcome,
+    paths: &[String],
+    ctx: &ToolContext,
+) -> ToolOutcome {
+    if outcome.is_error || paths.is_empty() {
+        return outcome;
+    }
+    let Some(lsp) = &ctx.lsp else {
+        return outcome;
+    };
+    let Ok(mut mgr) = lsp.lock() else {
+        return outcome;
+    };
+    let mut diags = Vec::new();
+    for path in paths {
+        diags.extend(mgr.notify_file_saved(Path::new(path)));
+    }
+    if !diags.is_empty() {
+        let formatted = crate::lsp::format_diagnostics(&diags);
+        if !formatted.is_empty() {
+            outcome
+                .output
+                .push_str(&format!("\n\n[LSP diagnostics]\n{}", formatted));
+        }
+    }
+    outcome
 }
 
 async fn execute_mcp(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {

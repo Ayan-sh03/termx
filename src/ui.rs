@@ -172,6 +172,8 @@ pub fn args_summary(name: &str, args: &serde_json::Value) -> String {
         "glob" => format!("{} {}", truncate(get("pattern"), 60), dim(get("path"))),
         "webfetch" => truncate(get("url"), 90),
         "websearch" | "search_tools" => truncate(get("query"), 80),
+        "oracle" | "ask_orackle" => truncate(get("query"), 80),
+        "lsp" => format!("{} {}", get("action"), truncate(get("path"), 60)),
         "execute_nu" => truncate(get("code"), 90),
         "skill" => {
             let id = args

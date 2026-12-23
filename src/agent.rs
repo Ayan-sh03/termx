@@ -151,6 +151,7 @@ pub struct Agent {
     cancel: Option<Arc<Cancellation>>,
     snapshots: Option<Arc<Mutex<SnapshotStore>>>,
     mcp: Option<Arc<Mutex<McpManager>>>,
+    lsp: Option<Arc<Mutex<crate::lsp::LspManager>>>,
     usage_state: Mutex<Usage>,
     file_stamps: Mutex<HashMap<String, FileStamp>>,
     auto_approve: AtomicBool,
@@ -190,6 +191,7 @@ impl Agent {
             cancel: None,
             snapshots: None,
             mcp: None,
+            lsp: None,
             usage_state,
             file_stamps: Mutex::new(HashMap::new()),
             auto_approve: AtomicBool::new(false),
@@ -221,6 +223,11 @@ impl Agent {
 
     pub fn with_mcp(mut self, mcp: Option<Arc<Mutex<McpManager>>>) -> Self {
         self.mcp = mcp;
+        self
+    }
+
+    pub fn with_lsp(mut self, lsp: Option<Arc<Mutex<crate::lsp::LspManager>>>) -> Self {
+        self.lsp = lsp;
         self
     }
 
@@ -1015,6 +1022,7 @@ impl Agent {
             llm: Some(self.llm.clone()),
             role_llms: self.opts.role_llms.clone(),
             mcp: self.mcp.clone(),
+            lsp: self.lsp.clone(),
             sink: Some(self.sink.clone()),
             stream_bash: self.opts.stream_bash,
             max_steps: self.opts.max_steps,
@@ -1089,6 +1097,14 @@ impl Agent {
     fn save(&self, session: &mut Session) {
         if self.opts.save_sessions {
             let _ = session.save_session();
+            if let Some(mcp) = &self.mcp
+                && let Ok(mcp) = mcp.lock()
+            {
+                let cache_path = crate::session::home_dir()
+                    .join("sessions")
+                    .join(format!("{}.nucage", session.id));
+                mcp.save_session_cache(&cache_path);
+            }
         }
     }
 }
@@ -1105,6 +1121,8 @@ fn parallel_safe(tool: &str) -> bool {
             | "websearch"
             | "skill"
             | "todoread"
+            | "lsp"
+            | "oracle"
             | "ask_orackle"
             | "search_tools"
             | "execute_nu"

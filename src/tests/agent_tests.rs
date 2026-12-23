@@ -618,4 +618,104 @@ mod tests {
         assert!(main_observer.get_call_history().is_empty());
         assert_eq!(compact_observer.get_call_history().len(), 1);
     }
+
+    #[test]
+    fn default_schemas_include_lsp_and_oracle_and_omit_legacy() {
+        let tools = ToolRegistry::new();
+        let schemas = tools.allowed_schemas_with_legacy(false, &[], false);
+        let names: Vec<&str> = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
+            .collect();
+
+        assert!(names.contains(&"lsp"));
+        assert!(names.contains(&"oracle"));
+        for legacy in [
+            "search_in_files",
+            "run_shell",
+            "list_dir",
+            "insert_in_file",
+            "ask_orackle",
+        ] {
+            assert!(
+                !names.contains(&legacy),
+                "legacy tool {} should be omitted",
+                legacy
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lsp_symbols_falls_back_to_outline() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("sample.rs");
+        std::fs::write(
+            &file,
+            "pub struct Widget {\n    id: usize,\n}\n\npub fn build_widget() {}\n",
+        )
+        .unwrap();
+
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system"));
+
+        let mut mock = MockLlmClient::new();
+        mock.add_tool_call_response(
+            "lsp",
+            &serde_json::json!({
+                "action": "symbols",
+                "path": file.display().to_string()
+            })
+            .to_string(),
+        );
+        let agent = Agent::new(
+            Box::new(mock),
+            ToolRegistry::new(),
+            opts(5, 2000, PermissionMode::Allow),
+        );
+
+        agent.run_turn(&mut session).await.unwrap();
+        let last = session.messages.last().unwrap();
+        assert_eq!(last.role, "tool");
+        let content = last.content.as_deref().unwrap_or("");
+        assert!(content.contains("Widget"), "got: {}", content);
+        assert!(content.contains("build_widget"), "got: {}", content);
+    }
+
+    #[tokio::test]
+    async fn oracle_tool_routes_through_oracle_role_llm() {
+        use std::sync::Arc;
+
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system"));
+
+        let mut main_mock = MockLlmClient::new();
+        main_mock.add_tool_call_response(
+            "oracle",
+            &serde_json::json!({
+                "query": "Why does this borrow checker error happen?"
+            })
+            .to_string(),
+        );
+        let main_observer = main_mock.clone();
+
+        let mut oracle_mock = MockLlmClient::new();
+        oracle_mock.add_text_response("ORACLE SECOND OPINION");
+        let oracle_observer = oracle_mock.clone();
+
+        let mut options = opts(5, 2000, PermissionMode::Allow);
+        options
+            .role_llms
+            .insert("oracle".to_string(), Arc::new(oracle_mock));
+
+        let agent = Agent::new(Box::new(main_mock), ToolRegistry::new(), options);
+        agent.run_turn(&mut session).await.unwrap();
+
+        let last = session.messages.last().unwrap();
+        assert_eq!(last.role, "tool");
+        assert_eq!(last.content.as_deref(), Some("ORACLE SECOND OPINION"));
+        assert_eq!(main_observer.get_call_history().len(), 1);
+        assert_eq!(oracle_observer.get_call_history().len(), 1);
+    }
 }

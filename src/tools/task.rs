@@ -30,6 +30,10 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         .or_else(|| args.get("agent"))
         .and_then(|v| v.as_str())
         .unwrap_or("general");
+    let isolation = args
+        .get("isolation")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
     if prompt.trim().is_empty() {
         return ToolOutcome::error("task requires a prompt");
     }
@@ -48,6 +52,14 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         .or_else(|| ctx.llm.clone());
     let Some(llm) = llm else {
         return ToolOutcome::error("subagent support is not available in this session");
+    };
+    let worktree = if isolation == "worktree" {
+        match crate::worktree::Worktree::create(&ctx.project_root, description) {
+            Ok(wt) => Some(wt),
+            Err(err) => return ToolOutcome::error(err),
+        }
+    } else {
+        None
     };
 
     let permission = custom.as_ref().and_then(|agent| agent.permission);
@@ -123,7 +135,8 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     };
     let mut agent = Agent::from_shared(llm, ToolRegistry::new(), options)
         .with_sink(child_sink)
-        .with_mcp(ctx.mcp.clone());
+        .with_mcp(ctx.mcp.clone())
+        .with_lsp(ctx.lsp.clone());
     if let Some(snapshots) = &ctx.snapshots {
         agent = agent.with_snapshots(snapshots.clone());
     }
@@ -132,6 +145,16 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         .as_ref()
         .map(|agent| agent.system_prompt.clone())
         .unwrap_or_else(|| subagent_prompt(&kind));
+    let mut task_prompt = prompt.to_string();
+    if let Some(wt) = &worktree {
+        let wt_note = format!(
+            "You are operating inside an isolated git worktree at '{}' (branch '{}'). Keep all file reads and edits inside this directory.",
+            wt.path.display(),
+            wt.branch
+        );
+        system.push_str(&format!("\n\n# Isolated worktree\n\n{}\n", wt_note));
+        task_prompt = format!("[Worktree: {}]\n\n{}", wt.path.display(), task_prompt);
+    }
     if let Ok(files) = load_instructions(&Config::default(), &ctx.project_root)
         && !files.is_empty()
     {
@@ -141,7 +164,10 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         }
     }
 
-    let cwd = ctx.cwd.display().to_string();
+    let cwd = worktree
+        .as_ref()
+        .map(|wt| wt.path.display().to_string())
+        .unwrap_or_else(|| ctx.cwd.display().to_string());
     let session_model = custom
         .as_ref()
         .and_then(|agent| agent.model.as_deref())
@@ -150,10 +176,24 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     session.parent_id = Some(ctx.session_id.clone());
     session.add_message(Message::system(system));
 
-    let result = Box::pin(agent.run_agent_loop(prompt.to_string(), &mut session)).await;
+    let result = Box::pin(agent.run_agent_loop(task_prompt, &mut session)).await;
     if ctx.save_sessions {
         let _ = session.save_session();
     }
+
+    let wt_suffix = match worktree {
+        Some(wt) if wt.has_changes() => format!(
+            "\n\nWorktree preserved: {} (branch: {})\n{}",
+            wt.path.display(),
+            wt.branch,
+            wt.diff_summary()
+        ),
+        Some(wt) => {
+            let _ = wt.cleanup(true);
+            String::new()
+        }
+        None => String::new(),
+    };
 
     match result {
         Ok(text) => {
@@ -163,15 +203,19 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
                 text.trim().to_string()
             };
             ToolOutcome::ok(format!(
-                "Subagent '{}' [{}] finished ({} messages, {} tokens).\n\n{}",
+                "Subagent '{}' [{}] finished ({} messages, {} tokens).\n\n{}{}",
                 description,
                 kind,
                 session.messages.len(),
                 session.usage.total_tokens,
-                text
+                text,
+                wt_suffix
             ))
         }
-        Err(err) => ToolOutcome::error(format!("Subagent '{}' failed: {}", description, err)),
+        Err(err) => ToolOutcome::error(format!(
+            "Subagent '{}' failed: {}{}",
+            description, err, wt_suffix
+        )),
     }
 }
 

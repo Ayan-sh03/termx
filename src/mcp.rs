@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -338,6 +338,7 @@ pub struct McpManager {
     codemode: bool,
     codemode_servers: usize,
     upstream_tools: usize,
+    native_tools: usize,
     allowed_hosts: Vec<String>,
     sandbox: Option<Arc<nucage::Sandbox>>,
 }
@@ -358,6 +359,7 @@ impl McpManager {
             codemode: false,
             codemode_servers: 0,
             upstream_tools: 0,
+            native_tools: 0,
             allowed_hosts: Vec::new(),
             sandbox: None,
         }
@@ -391,12 +393,31 @@ impl McpManager {
         trust_project: bool,
         options: CodeModeOptions,
     ) -> Self {
-        if std::env::var("TERMX_NO_MCP").ok().as_deref() == Some("1") {
+        let lsp = Arc::new(Mutex::new(crate::lsp::LspManager::new(
+            project_root.to_path_buf(),
+        )));
+        Self::start_with_native(project_root, trust_project, options, lsp)
+    }
+
+    /// Start configured MCP/OpenAPI/REST servers and mount native in-process
+    /// `nucage` tools backed by the shared `LspManager`.
+    pub fn start_with_native(
+        project_root: &Path,
+        trust_project: bool,
+        options: CodeModeOptions,
+        lsp: Arc<Mutex<crate::lsp::LspManager>>,
+    ) -> Self {
+        let no_mcp = std::env::var("TERMX_NO_MCP").ok().as_deref() == Some("1");
+        if no_mcp && !options.enabled {
             return Self::empty();
         }
-        let loaded = load_mcp_configs(project_root, trust_project);
+        let loaded = if no_mcp {
+            LoadedMcpConfigs::default()
+        } else {
+            load_mcp_configs(project_root, trust_project)
+        };
         if options.enabled {
-            return Self::start_codemode(loaded, options);
+            return Self::start_codemode(project_root, loaded, options, lsp);
         }
         let mut manager = Self::empty();
         for (name, config) in loaded.servers {
@@ -435,9 +456,17 @@ impl McpManager {
         manager
     }
 
-    fn start_codemode(loaded: LoadedMcpConfigs, options: CodeModeOptions) -> Self {
+    fn start_codemode(
+        project_root: &Path,
+        loaded: LoadedMcpConfigs,
+        options: CodeModeOptions,
+        lsp: Arc<Mutex<crate::lsp::LspManager>>,
+    ) -> Self {
         let mut manager = Self::empty();
         manager.codemode = true;
+
+        let native = crate::nucage_tools::build_native_tools(project_root.to_path_buf(), lsp);
+        let native_count = native.len();
 
         let effective_cache_ttl = options.http_cache_ttl_secs.or(loaded.cache_ttl_secs);
         let allow_private_net = options.allow_private_net || loaded.allow_private_net;
@@ -481,11 +510,7 @@ impl McpManager {
             }
         }
 
-        if upstream_config.servers.is_empty() && allow_hosts.is_empty() {
-            return manager;
-        }
-
-        let (connected_names, registry, catalog) = if !upstream_config.servers.is_empty() {
+        let (connected_names, registry, mut catalog) = if !upstream_config.servers.is_empty() {
             // `Upstreams::connect_config_resilient` creates its own Tokio runtime and
             // calls `block_on`, so run it off any caller Tokio worker thread.
             let connect_result = std::thread::spawn(move || {
@@ -493,33 +518,44 @@ impl McpManager {
             })
             .join();
 
-            let (upstreams, errs) = match connect_result {
-                Ok(Ok(pair)) => pair,
+            match connect_result {
+                Ok(Ok((upstreams, errs))) => {
+                    manager.errors.extend(errs);
+                    let connected_names = upstreams.server_names();
+                    manager.codemode_servers = upstreams.server_count();
+                    let (registry, catalog) = nucage::ToolRegistry::from_upstreams(upstreams);
+                    (connected_names, registry, catalog)
+                }
                 Ok(Err(err)) => {
                     manager.errors.push(format!("codemode: {err:#}"));
-                    return manager;
+                    (
+                        Vec::new(),
+                        nucage::ToolRegistry::empty(),
+                        nucage::Catalog::empty(),
+                    )
                 }
                 Err(_) => {
                     manager
                         .errors
                         .push("codemode: upstream connection thread panicked".to_string());
-                    return manager;
+                    (
+                        Vec::new(),
+                        nucage::ToolRegistry::empty(),
+                        nucage::Catalog::empty(),
+                    )
                 }
-            };
-
-            manager.errors.extend(errs);
-            let connected_names = upstreams.server_names();
-            manager.codemode_servers = upstreams.server_count();
-            manager.upstream_tools = upstreams.catalog().tools.len();
-            let (registry, catalog) = nucage::ToolRegistry::from_upstreams(upstreams);
-            (connected_names, registry, catalog)
+            }
         } else {
             (
                 Vec::new(),
-                nucage::ToolRegistry::from_json_value(Value::Null),
-                nucage::Catalog { tools: Vec::new() },
+                nucage::ToolRegistry::empty(),
+                nucage::Catalog::empty(),
             )
         };
+
+        let registry = registry.with_native_tools(&mut catalog, native);
+        manager.native_tools = native_count;
+        manager.upstream_tools = catalog.tools.len();
 
         let timeout = nucage::Sandbox::default_timeout();
         let http_client = if allow_hosts.is_empty() {
@@ -586,7 +622,31 @@ impl McpManager {
     }
 
     pub fn upstream_tool_count(&self) -> usize {
-        self.upstream_tools
+        self.upstream_tools.saturating_sub(self.native_tools)
+    }
+
+    pub fn native_tool_count(&self) -> usize {
+        self.native_tools
+    }
+
+    pub fn save_session_cache(&self, path: &Path) {
+        if let Some(sandbox) = &self.sandbox
+            && !sandbox.session_keys().is_empty()
+        {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = sandbox.save_session(path);
+        }
+    }
+
+    pub fn load_session_cache(&self, path: &Path) -> usize {
+        if let Some(sandbox) = &self.sandbox
+            && path.is_file()
+        {
+            return sandbox.load_session(path).unwrap_or(0);
+        }
+        0
     }
 
     pub fn allowed_hosts(&self) -> &[String] {

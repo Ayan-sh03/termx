@@ -9,8 +9,12 @@ mod hooks;
 mod input;
 mod line_editor;
 mod llm_client;
+mod lsp;
 mod mcp;
+mod nucage_tools;
+mod outline;
 mod permissions;
+mod providers;
 mod session;
 mod skills;
 mod snapshot;
@@ -19,6 +23,7 @@ mod tools;
 mod types;
 mod ui;
 mod utils;
+mod worktree;
 
 #[cfg(test)]
 mod mocks;

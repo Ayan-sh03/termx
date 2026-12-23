@@ -155,12 +155,12 @@ echo "== MCP stdio =="
 cat > .mcp.json <<JSON
 {"mcpServers":{"mock":{"command":"python3","args":["$ROOT/scripts/mock_mcp_server.py"]}}}
 JSON
-"$BIN" -p "use mcp" --format stream-json > mcp_untrusted.jsonl
+"$BIN" --no-codemode -p "use mcp" --format stream-json > mcp_untrusted.jsonl
 grep -q "echo: hello-mcp" mcp_untrusted.jsonl && fail "untrusted project MCP server ran"
-"$BIN" --trust --yolo -p "use mcp" --format stream-json > mcp.jsonl
+"$BIN" --no-codemode --trust --yolo -p "use mcp" --format stream-json > mcp.jsonl
 grep -q "echo: hello-mcp" mcp.jsonl || fail "MCP tool result missing"
 grep -q "MCP OK" mcp.jsonl || fail "MCP final answer missing"
-printf '/mcp\n/exit\n' | "$BIN" --trust -i --no-banner > mcp_interactive.txt 2>&1
+printf '/mcp\n/exit\n' | "$BIN" --no-codemode --trust -i --no-banner > mcp_interactive.txt 2>&1
 grep -q "mcp__mock__echo" mcp_interactive.txt || fail "/mcp did not list the tool"
 rm -f .mcp.json
 pass "MCP initialize / tools list / tools call"
