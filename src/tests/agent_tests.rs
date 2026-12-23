@@ -25,6 +25,11 @@ mod tests {
             save_sessions: false,
             disabled_tools: vec![],
             denied_commands: vec![],
+            compact_threshold_tokens: None,
+            include_legacy_tools: false,
+            hooks: Default::default(),
+            role_llms: Default::default(),
+            stream_bash: false,
         }
     }
 
@@ -46,6 +51,7 @@ mod tests {
             content: Some("This is a very long tool response that definitely exceeds the observation clip limit of fifty characters and should be truncated".to_string()),
             tool_calls: None,
             tool_call_id: None,
+            ..Default::default()
         });
         session.add_message(Message::user("Normal message"));
 
@@ -395,6 +401,7 @@ mod tests {
             content: None,
             tool_calls: Some(vec![call]),
             tool_call_id: None,
+            ..Default::default()
         });
         session.add_message(Message::user("next"));
         crate::session::repair_tool_calls(&mut session);
@@ -414,5 +421,201 @@ mod tests {
         assert_eq!(session.messages[1].role, "user");
         assert_eq!(session.title, Some("Test Session".to_string()));
         assert_eq!(session.model, Some("test-model".to_string()));
+    }
+
+    #[tokio::test]
+    async fn stale_file_detection_rejects_edit_after_external_change() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("stale.txt");
+        let path_str = file.display().to_string();
+        std::fs::write(&file, "hello\n").unwrap();
+
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system"));
+
+        let mut mock = MockLlmClient::new();
+        mock.add_tool_call_response(
+            "read_file",
+            &serde_json::json!({ "path": path_str }).to_string(),
+        );
+        mock.add_tool_call_response(
+            "edit_file",
+            &serde_json::json!({
+                "path": path_str,
+                "old_str": "hello",
+                "new_str": "agent"
+            })
+            .to_string(),
+        );
+        let agent = Agent::new(
+            Box::new(mock),
+            ToolRegistry::new(),
+            opts(5, 1000, PermissionMode::Allow),
+        );
+
+        agent.run_turn(&mut session).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::write(&file, "hello changed externally!\n").unwrap();
+
+        agent.run_turn(&mut session).await.unwrap();
+        let last = session.messages.last().unwrap();
+        assert_eq!(last.role, "tool");
+        let content = last.content.as_deref().unwrap_or("");
+        assert!(content.contains("changed on disk"), "got: {}", content);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "hello changed externally!\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_tool_hook_blocks_tool_execution() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("blocked.txt");
+        let path_str = file.display().to_string();
+
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system"));
+
+        let mut mock = MockLlmClient::new();
+        mock.add_tool_call_response(
+            "write_file",
+            &serde_json::json!({
+                "path": path_str,
+                "content": "should not be written"
+            })
+            .to_string(),
+        );
+        let mut options = opts(5, 1000, PermissionMode::Allow);
+        options.hooks.pre_tool.push(crate::hooks::HookSpec {
+            command: "echo denied by policy >&2; exit 2".to_string(),
+            tool: Some("write_file".to_string()),
+            ..Default::default()
+        });
+        let agent = Agent::new(Box::new(mock), ToolRegistry::new(), options);
+
+        agent.run_turn(&mut session).await.unwrap();
+        assert!(!file.exists());
+        let last = session.messages.last().unwrap();
+        assert_eq!(last.role, "tool");
+        let content = last.content.as_deref().unwrap_or("");
+        assert!(
+            content.contains("Blocked by pre_tool hook"),
+            "got: {}",
+            content
+        );
+        assert!(content.contains("denied by policy"), "got: {}", content);
+    }
+
+    #[tokio::test]
+    async fn post_edit_hook_injects_output_into_tool_result() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("edited.txt");
+        let path_str = file.display().to_string();
+
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system"));
+
+        let mut mock = MockLlmClient::new();
+        mock.add_tool_call_response(
+            "write_file",
+            &serde_json::json!({
+                "path": path_str,
+                "content": "ok\n"
+            })
+            .to_string(),
+        );
+        let mut options = opts(5, 1000, PermissionMode::Allow);
+        options.hooks.post_edit.push(crate::hooks::HookSpec {
+            command: "echo LINT_WARN_MARKER; exit 1".to_string(),
+            tool: Some("write_file".to_string()),
+            ..Default::default()
+        });
+        let agent = Agent::new(Box::new(mock), ToolRegistry::new(), options);
+
+        agent.run_turn(&mut session).await.unwrap();
+        assert!(file.exists());
+        let last = session.messages.last().unwrap();
+        assert_eq!(last.role, "tool");
+        let content = last.content.as_deref().unwrap_or("");
+        assert!(content.contains("LINT_WARN_MARKER"), "got: {}", content);
+    }
+
+    #[tokio::test]
+    async fn token_threshold_triggers_auto_compaction() {
+        use std::sync::{Arc, Mutex};
+
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system prompt"));
+        for i in 0..8 {
+            session.add_message(Message::user(format!("u{}", i)));
+            session.add_message(Message::assistant(format!("a{}", i)));
+        }
+        session.usage.last_prompt_tokens = 5_000;
+
+        let mut mock = MockLlmClient::new();
+        mock.add_text_response("final reply");
+        mock.add_text_response("TOKEN COMPACTED SUMMARY");
+
+        let mut options = opts(5, 1000, PermissionMode::Allow);
+        options.auto_compact = true;
+        options.compact_threshold_chars = 10_000_000;
+        options.compact_threshold_tokens = Some(4_000);
+        options.compact_keep_messages = 4;
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let agent = Agent::new(Box::new(mock), ToolRegistry::new(), options).with_sink(Arc::new(
+            move |event| {
+                sink_events.lock().unwrap().push(event);
+            },
+        ));
+
+        let result = agent
+            .run_agent_loop("trigger".into(), &mut session)
+            .await
+            .unwrap();
+        assert_eq!(result, "final reply");
+        assert_eq!(session.summary.as_deref(), Some("TOKEN COMPACTED SUMMARY"));
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Compacted { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_uses_role_llm_when_configured() {
+        use std::sync::Arc;
+
+        let mut session = Session::new(None, None);
+        session.add_message(Message::system("system prompt"));
+        for i in 0..10 {
+            session.add_message(Message::user(format!("msg {}", i)));
+            session.add_message(Message::assistant(format!("reply {}", i)));
+        }
+
+        let mut main_mock = MockLlmClient::new();
+        main_mock.add_text_response("MAIN CLIENT SUMMARY");
+        let main_observer = main_mock.clone();
+
+        let mut compact_mock = MockLlmClient::new();
+        compact_mock.add_text_response("COMPACT ROLE SUMMARY");
+        let compact_observer = compact_mock.clone();
+
+        let mut options = opts(5, 1000, PermissionMode::Allow);
+        options.compact_keep_messages = 4;
+        options
+            .role_llms
+            .insert("compact".to_string(), Arc::new(compact_mock));
+
+        let agent = Agent::new(Box::new(main_mock), ToolRegistry::new(), options);
+        let stats = agent.compact(&mut session, None).await.unwrap();
+        assert!(stats.summarized);
+        assert_eq!(session.summary.as_deref(), Some("COMPACT ROLE SUMMARY"));
+        assert!(main_observer.get_call_history().is_empty());
+        assert_eq!(compact_observer.get_call_history().len(), 1);
     }
 }

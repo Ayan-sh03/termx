@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -13,15 +13,16 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::cancel::Cancellation;
+use crate::hooks::{HookContext, HooksConfig, run_hooks};
 use crate::llm_client::LlmClient;
 use crate::mcp::McpManager;
 use crate::permissions::{Decision, Permissions};
 use crate::session::Session;
 use crate::snapshot::SnapshotStore;
 use crate::tool_registry::ToolRegistry;
-use crate::tools::{self, ToolContext, ToolOutcome};
-use crate::types::{Message, Usage};
-use crate::utils::clip;
+use crate::tools::{self, FileStamp, ToolContext, ToolOutcome};
+use crate::types::{ImageAttachment, Message, Usage};
+use crate::utils::{clip, clip_head_tail};
 
 pub type DeltaHandler = Arc<dyn for<'a> Fn(&'a str) + Send + Sync + 'static>;
 
@@ -55,6 +56,7 @@ pub trait LlmClientTrait {
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
     TextDelta(String),
+    Reasoning(String),
     Assistant {
         content: Option<String>,
         streamed: bool,
@@ -70,6 +72,14 @@ pub enum AgentEvent {
         is_error: bool,
         duration_ms: u128,
         telemetry: Option<String>,
+    },
+    ToolOutput {
+        name: String,
+        chunk: String,
+    },
+    SubagentEvent {
+        label: String,
+        detail: String,
     },
     Info(String),
     Usage(Usage),
@@ -101,6 +111,11 @@ pub struct AgentOptions {
     pub save_sessions: bool,
     pub disabled_tools: Vec<String>,
     pub denied_commands: Vec<String>,
+    pub compact_threshold_tokens: Option<u64>,
+    pub include_legacy_tools: bool,
+    pub hooks: HooksConfig,
+    pub role_llms: HashMap<String, Arc<dyn LlmClientTrait + Send + Sync>>,
+    pub stream_bash: bool,
 }
 
 impl Default for AgentOptions {
@@ -119,6 +134,11 @@ impl Default for AgentOptions {
             save_sessions: true,
             disabled_tools: Vec::new(),
             denied_commands: Vec::new(),
+            compact_threshold_tokens: None,
+            include_legacy_tools: false,
+            hooks: HooksConfig::default(),
+            role_llms: HashMap::new(),
+            stream_bash: false,
         }
     }
 }
@@ -132,6 +152,7 @@ pub struct Agent {
     snapshots: Option<Arc<Mutex<SnapshotStore>>>,
     mcp: Option<Arc<Mutex<McpManager>>>,
     usage_state: Mutex<Usage>,
+    file_stamps: Mutex<HashMap<String, FileStamp>>,
     auto_approve: AtomicBool,
 }
 
@@ -170,6 +191,7 @@ impl Agent {
             snapshots: None,
             mcp: None,
             usage_state,
+            file_stamps: Mutex::new(HashMap::new()),
             auto_approve: AtomicBool::new(false),
         }
     }
@@ -212,6 +234,14 @@ impl Agent {
 
     pub fn llm(&self) -> Arc<dyn LlmClientTrait + Send + Sync> {
         self.llm.clone()
+    }
+
+    /// Replace the active LLM client and reset usage baseline so session deltas stay accurate.
+    pub fn set_llm(&mut self, llm: Arc<dyn LlmClientTrait + Send + Sync>) {
+        self.llm = llm;
+        if let Ok(mut last) = self.usage_state.lock() {
+            *last = self.llm.usage();
+        }
     }
 
     pub fn tools(&self) -> &ToolRegistry {
@@ -296,9 +326,11 @@ impl Agent {
             return Err(anyhow!("interrupted"));
         }
 
-        let mut schemas = self
-            .tools
-            .allowed_schemas(self.opts.plan_mode, &self.opts.disabled_tools);
+        let mut schemas = self.tools.allowed_schemas_with_legacy(
+            self.opts.plan_mode,
+            &self.opts.disabled_tools,
+            self.opts.include_legacy_tools,
+        );
         if let Some(mcp) = &self.mcp
             && let Ok(mcp) = mcp.lock()
             && let Some(list) = schemas.as_array_mut()
@@ -378,6 +410,11 @@ impl Agent {
 
         session.add_message(step.clone());
         self.sync_usage(session);
+        if let Some(reasoning) = &step.reasoning
+            && !reasoning.trim().is_empty()
+        {
+            self.emit(AgentEvent::Reasoning(reasoning.clone()));
+        }
         let had_tool_calls = step
             .tool_calls
             .as_ref()
@@ -471,6 +508,33 @@ impl Agent {
             }
         }
 
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if !self.opts.hooks.pre_tool.is_empty() {
+            let mut filtered = Vec::with_capacity(approved.len());
+            for (index, name, args) in approved {
+                let path = args.get("path").and_then(|v| v.as_str()).map(String::from);
+                let hook_ctx = HookContext {
+                    event: "pre_tool".to_string(),
+                    tool: Some(name.clone()),
+                    path,
+                    cwd: cwd.clone(),
+                    is_error: false,
+                };
+                let hook_res = run_hooks(&self.opts.hooks.pre_tool, &hook_ctx, true).await;
+                if hook_res.blocked {
+                    let message = format!(
+                        "Blocked by pre_tool hook:\n{}",
+                        hook_res.messages.join("\n")
+                    );
+                    self.emit(AgentEvent::Info(message.clone()));
+                    outcomes[index] = Some(ToolOutcome::error(message));
+                } else {
+                    filtered.push((index, name, args));
+                }
+            }
+            approved = filtered;
+        }
+
         for (_, name, args) in &approved {
             self.emit(AgentEvent::ToolStart {
                 name: name.clone(),
@@ -493,7 +557,7 @@ impl Agent {
         }
 
         if !approved.is_empty() {
-            let context = self.tool_context(session, read_files);
+            let mut context = self.tool_context(session, read_files);
             let (parallel, sequential): (Vec<_>, Vec<_>) = approved
                 .into_iter()
                 .partition(|(_, name, _)| parallel_safe(name));
@@ -505,7 +569,7 @@ impl Agent {
                         let started = std::time::Instant::now();
                         let mut outcome = tools::execute(&name, &args, context).await;
                         outcome.duration_ms = started.elapsed().as_millis();
-                        (index, name, outcome)
+                        (index, name, args, outcome)
                     }
                 });
                 let results = match self.wait_cancel(join_all(futures)).await {
@@ -515,16 +579,21 @@ impl Agent {
                         return Err(err);
                     }
                 };
-                for (index, name, outcome) in results {
+                for (index, name, args, mut outcome) in results {
+                    self.finish_tool_outcome(&name, &args, &mut outcome, &cwd)
+                        .await;
                     let clip_limit = self.effective_clip(&name);
                     self.emit(AgentEvent::ToolEnd {
                         name,
-                        output: clip(&outcome.output, clip_limit),
+                        output: clip_head_tail(&outcome.output, clip_limit),
                         is_error: outcome.is_error,
                         duration_ms: outcome.duration_ms,
                         telemetry: outcome.telemetry.clone(),
                     });
                     outcomes[index] = Some(outcome);
+                }
+                if let Ok(stamps) = self.file_stamps.lock() {
+                    context.read_stamps = stamps.clone();
                 }
             }
 
@@ -543,10 +612,15 @@ impl Agent {
                     }
                 };
                 outcome.duration_ms = started.elapsed().as_millis();
+                self.finish_tool_outcome(&name, &args, &mut outcome, &cwd)
+                    .await;
+                if let Ok(stamps) = self.file_stamps.lock() {
+                    context.read_stamps = stamps.clone();
+                }
                 let clip_limit = self.effective_clip(&name);
                 self.emit(AgentEvent::ToolEnd {
                     name,
-                    output: clip(&outcome.output, clip_limit),
+                    output: clip_head_tail(&outcome.output, clip_limit),
                     is_error: outcome.is_error,
                     duration_ms: outcome.duration_ms,
                     telemetry: outcome.telemetry.clone(),
@@ -562,7 +636,8 @@ impl Agent {
             if let Some(todos) = outcome.todos.take() {
                 session.todos = todos;
             }
-            let mut text = clip(&outcome.output, self.effective_clip(&call.function.name));
+            let mut text =
+                clip_head_tail(&outcome.output, self.effective_clip(&call.function.name));
             if outcome.is_error {
                 text = format!("Error: {}", text);
             }
@@ -584,8 +659,24 @@ impl Agent {
         initial_user_input: String,
         session: &mut Session,
     ) -> Result<String> {
+        self.run_agent_loop_with_images(initial_user_input, Vec::new(), session)
+            .await
+    }
+
+    /// Run a full user turn loop, optionally attaching image inputs to the user message.
+    pub async fn run_agent_loop_with_images(
+        &self,
+        initial_user_input: String,
+        images: Vec<ImageAttachment>,
+        session: &mut Session,
+    ) -> Result<String> {
         crate::session::repair_tool_calls(session);
-        session.add_message(Message::user(initial_user_input));
+        let user_message = if images.is_empty() {
+            Message::user(initial_user_input)
+        } else {
+            Message::user_with_images(initial_user_input, images)
+        };
+        session.add_message(user_message);
 
         let mut last_text = String::new();
         for step in 0..self.opts.max_steps {
@@ -598,6 +689,7 @@ impl Agent {
                 }
                 self.maybe_auto_compact(session).await;
                 self.emit(AgentEvent::Usage(session.usage.clone()));
+                self.run_on_turn_end_hooks().await;
                 return Ok(last_text);
             }
             self.maybe_auto_compact(session).await;
@@ -637,7 +729,110 @@ impl Agent {
         session.add_message(final_message);
         self.sync_usage(session);
         self.save(session);
+        self.run_on_turn_end_hooks().await;
         Ok(output)
+    }
+
+    async fn finish_tool_outcome(
+        &self,
+        name: &str,
+        args: &Value,
+        outcome: &mut ToolOutcome,
+        cwd: &Path,
+    ) {
+        self.update_file_stamps(name, args, outcome.is_error);
+
+        let path = args.get("path").and_then(|v| v.as_str()).map(String::from);
+        let mut hook_messages = Vec::new();
+        if !self.opts.hooks.post_tool.is_empty() {
+            let hook_ctx = HookContext {
+                event: "post_tool".to_string(),
+                tool: Some(name.to_string()),
+                path: path.clone(),
+                cwd: cwd.to_path_buf(),
+                is_error: outcome.is_error,
+            };
+            let res = run_hooks(&self.opts.hooks.post_tool, &hook_ctx, false).await;
+            hook_messages.extend(res.messages);
+        }
+        if crate::permissions::is_mutating(name)
+            && !outcome.is_error
+            && !self.opts.hooks.post_edit.is_empty()
+        {
+            let hook_ctx = HookContext {
+                event: "post_edit".to_string(),
+                tool: Some(name.to_string()),
+                path,
+                cwd: cwd.to_path_buf(),
+                is_error: outcome.is_error,
+            };
+            let res = run_hooks(&self.opts.hooks.post_edit, &hook_ctx, false).await;
+            hook_messages.extend(res.messages);
+        }
+        if !hook_messages.is_empty() {
+            if !outcome.output.is_empty() {
+                outcome.output.push('\n');
+            }
+            outcome.output.push_str(&hook_messages.join("\n"));
+        }
+    }
+
+    fn update_file_stamps(&self, name: &str, args: &Value, is_error: bool) {
+        if is_error {
+            return;
+        }
+        if name == "read_file" {
+            if let Some(path) = args.get("path").and_then(|v| v.as_str())
+                && let Some(stamp) = tools::file_stamp(path)
+                && let Ok(mut stamps) = self.file_stamps.lock()
+            {
+                stamps.insert(normalize_path(path), stamp);
+            }
+            return;
+        }
+        if crate::permissions::is_mutating(name) {
+            let paths = if name == "apply_patch" {
+                args.get("patch")
+                    .and_then(|v| v.as_str())
+                    .map(tools::affected_paths)
+                    .unwrap_or_default()
+            } else {
+                args.get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|p| vec![p.to_string()])
+                    .unwrap_or_default()
+            };
+            if let Ok(mut stamps) = self.file_stamps.lock() {
+                for path in paths {
+                    let normalized = normalize_path(&path);
+                    match tools::file_stamp(&path) {
+                        Some(stamp) => {
+                            stamps.insert(normalized, stamp);
+                        }
+                        None => {
+                            stamps.remove(&normalized);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_on_turn_end_hooks(&self) {
+        if self.opts.hooks.on_turn_end.is_empty() {
+            return;
+        }
+        let hook_ctx = HookContext {
+            event: "on_turn_end".to_string(),
+            tool: None,
+            path: None,
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            is_error: false,
+        };
+        let hook_res = run_hooks(&self.opts.hooks.on_turn_end, &hook_ctx, false).await;
+        for msg in hook_res.messages {
+            self.emit(AgentEvent::Info(msg));
+        }
     }
 
     async fn maybe_auto_compact(&self, session: &mut Session) {
@@ -647,7 +842,12 @@ impl Agent {
         if session.messages.len() < 4 {
             return;
         }
-        if session.message_chars() <= self.opts.compact_threshold_chars {
+        let over_tokens = self
+            .opts
+            .compact_threshold_tokens
+            .is_some_and(|limit| session.usage.last_prompt_tokens >= limit);
+        let over_chars = session.message_chars() > self.opts.compact_threshold_chars;
+        if !over_tokens && !over_chars {
             return;
         }
         match self.compact(session, None).await {
@@ -771,7 +971,8 @@ impl Agent {
             user.push_str(&format!("\n\nAdditional instructions: {}", extra.trim()));
         }
         let messages = vec![system, Message::user(user)];
-        let future = self.llm.chat_once_no_stream(&messages);
+        let client = self.opts.role_llms.get("compact").unwrap_or(&self.llm);
+        let future = client.chat_once_no_stream(&messages);
         let future = timeout(self.opts.step_timeout * 2, future);
         let response: Message = match &self.cancel {
             Some(cancel) => tokio::select! {
@@ -790,6 +991,11 @@ impl Agent {
     }
 
     fn tool_context(&self, session: &Session, read_files: HashSet<String>) -> ToolContext {
+        let read_stamps = self
+            .file_stamps
+            .lock()
+            .map(|stamps| stamps.clone())
+            .unwrap_or_default();
         ToolContext {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             model: self.llm.model(),
@@ -801,12 +1007,16 @@ impl Agent {
             denied_commands: self.opts.denied_commands.clone(),
             disabled_tools: self.opts.disabled_tools.clone(),
             read_files,
+            read_stamps,
             todos: session.todos.clone(),
             permissions: self.opts.permissions.clone(),
             snapshots: self.snapshots.clone(),
             project_root: crate::config::project_root(),
             llm: Some(self.llm.clone()),
+            role_llms: self.opts.role_llms.clone(),
             mcp: self.mcp.clone(),
+            sink: Some(self.sink.clone()),
+            stream_bash: self.opts.stream_bash,
             max_steps: self.opts.max_steps,
             step_timeout: self.opts.step_timeout,
             compact_threshold_chars: self.opts.compact_threshold_chars,
@@ -855,6 +1065,13 @@ impl Agent {
                     .saturating_sub(last.completion_tokens),
                 total_tokens: current.total_tokens.saturating_sub(last.total_tokens),
                 requests: current.requests.saturating_sub(last.requests),
+                cache_read_tokens: current
+                    .cache_read_tokens
+                    .saturating_sub(last.cache_read_tokens),
+                cache_creation_tokens: current
+                    .cache_creation_tokens
+                    .saturating_sub(last.cache_creation_tokens),
+                last_prompt_tokens: current.last_prompt_tokens,
             };
             session.usage.add(&delta);
             *last = current;

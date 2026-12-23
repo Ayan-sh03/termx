@@ -36,8 +36,7 @@ mod tests {
         let message = Message {
             role: "user".to_string(),
             content: Some("Hello".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
+            ..Default::default()
         };
 
         session.add_message(message);
@@ -57,8 +56,7 @@ mod tests {
         session.add_message(Message {
             role: "user".to_string(),
             content: Some("Initial".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
+            ..Default::default()
         });
 
         // Replace all messages
@@ -66,14 +64,12 @@ mod tests {
             Message {
                 role: "system".to_string(),
                 content: Some("System prompt".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
+                ..Default::default()
             },
             Message {
                 role: "user".to_string(),
                 content: Some("New message".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
+                ..Default::default()
             },
         ];
 
@@ -114,8 +110,7 @@ mod tests {
         session.add_message(Message {
             role: "user".to_string(),
             content: Some("Test message".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
+            ..Default::default()
         });
 
         // Test that session can be serialized to JSON
@@ -138,8 +133,7 @@ mod tests {
             session.add_message(Message {
                 role: "user".to_string(),
                 content: Some(format!("Message {}", i)),
-                tool_calls: None,
-                tool_call_id: None,
+                ..Default::default()
             });
         }
 

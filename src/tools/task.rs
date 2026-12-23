@@ -40,7 +40,13 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
             Err(err) => return ToolOutcome::error(err),
         },
     };
-    let Some(llm) = ctx.llm.clone() else {
+    let llm = custom
+        .as_ref()
+        .and_then(|agent| agent.profile.as_deref().or(agent.model.as_deref()))
+        .and_then(|profile| ctx.role_llms.get(profile).cloned())
+        .or_else(|| ctx.role_llms.get(&kind).cloned())
+        .or_else(|| ctx.llm.clone());
+    let Some(llm) = llm else {
         return ToolOutcome::error("subagent support is not available in this session");
     };
 
@@ -80,9 +86,43 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         save_sessions: ctx.save_sessions,
         disabled_tools,
         denied_commands: ctx.denied_commands.clone(),
+        compact_threshold_tokens: None,
+        include_legacy_tools: false,
+        hooks: Default::default(),
+        role_llms: ctx.role_llms.clone(),
+        stream_bash: false,
+    };
+    let label = format!("{}:{}", kind, description);
+    let child_sink: crate::agent::EventSink = match &ctx.sink {
+        Some(parent) => {
+            let parent = parent.clone();
+            let label = label.clone();
+            std::sync::Arc::new(move |event: crate::agent::AgentEvent| match event {
+                crate::agent::AgentEvent::ToolStart { name, args } => {
+                    let summary = crate::ui::args_summary(&name, &args);
+                    let detail = if summary.is_empty() {
+                        name
+                    } else {
+                        format!("{} {}", name, summary)
+                    };
+                    (parent)(crate::agent::AgentEvent::SubagentEvent {
+                        label: label.clone(),
+                        detail,
+                    });
+                }
+                crate::agent::AgentEvent::Info(msg) => {
+                    (parent)(crate::agent::AgentEvent::SubagentEvent {
+                        label: label.clone(),
+                        detail: msg,
+                    });
+                }
+                _ => {}
+            })
+        }
+        None => noop_sink(),
     };
     let mut agent = Agent::from_shared(llm, ToolRegistry::new(), options)
-        .with_sink(noop_sink())
+        .with_sink(child_sink)
         .with_mcp(ctx.mcp.clone());
     if let Some(snapshots) = &ctx.snapshots {
         agent = agent.with_snapshots(snapshots.clone());
@@ -102,7 +142,11 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     }
 
     let cwd = ctx.cwd.display().to_string();
-    let mut session = Session::new_with_cwd(Some(description), Some(&ctx.model), cwd);
+    let session_model = custom
+        .as_ref()
+        .and_then(|agent| agent.model.as_deref())
+        .unwrap_or(&ctx.model);
+    let mut session = Session::new_with_cwd(Some(description), Some(session_model), cwd);
     session.parent_id = Some(ctx.session_id.clone());
     session.add_message(Message::system(system));
 

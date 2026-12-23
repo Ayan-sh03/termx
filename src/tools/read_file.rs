@@ -1,8 +1,30 @@
 use std::fs::{File, metadata};
 use std::io::{BufRead, BufReader};
+use std::time::UNIX_EPOCH;
 
 const MAX_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10MB
 const DEFAULT_MAX_LINES: usize = 2000;
+
+/// Lightweight file freshness stamp for stale-file detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified_nanos: Option<u128>,
+}
+
+/// Return the current byte length and modification timestamp for `path`.
+pub fn file_stamp(path: &str) -> Option<FileStamp> {
+    let meta = metadata(path).ok()?;
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Some(FileStamp {
+        len: meta.len(),
+        modified_nanos,
+    })
+}
 
 /// Read a file (with line numbers) or list a directory.
 pub fn read_file(
@@ -84,4 +106,26 @@ pub fn read_file(
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_stamp_detects_modification() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("sample.txt");
+        let path_str = path.to_str().unwrap();
+
+        std::fs::write(&path, "hello").unwrap();
+        let before = file_stamp(path_str).expect("stamp before");
+        assert_eq!(before.len, 5);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "hello world!").unwrap();
+        let after = file_stamp(path_str).expect("stamp after");
+        assert_eq!(after.len, 12);
+        assert_ne!(before, after);
+    }
 }

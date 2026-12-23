@@ -15,7 +15,15 @@ pub struct FunctionCall {
     pub arguments: String, // raw JSON string
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub media_type: String,
+    pub base64_data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Message {
     pub role: String, // "user" | "assistant" | "tool" | "system"
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -24,6 +32,15 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Model thinking/reasoning text preserved across turns when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    /// Provider-specific signature for thinking blocks (e.g. Anthropic `signature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_signature: Option<String>,
+    /// Attached images (e.g. from `@screenshot.png`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
 }
 
 impl Message {
@@ -31,8 +48,7 @@ impl Message {
         Self {
             role: "system".into(),
             content: Some(content.into()),
-            tool_calls: None,
-            tool_call_id: None,
+            ..Default::default()
         }
     }
 
@@ -40,8 +56,16 @@ impl Message {
         Self {
             role: "user".into(),
             content: Some(content.into()),
-            tool_calls: None,
-            tool_call_id: None,
+            ..Default::default()
+        }
+    }
+
+    pub fn user_with_images(content: impl Into<String>, images: Vec<ImageAttachment>) -> Self {
+        Self {
+            role: "user".into(),
+            content: Some(content.into()),
+            images,
+            ..Default::default()
         }
     }
 
@@ -50,8 +74,7 @@ impl Message {
         Self {
             role: "assistant".into(),
             content: Some(content.into()),
-            tool_calls: None,
-            tool_call_id: None,
+            ..Default::default()
         }
     }
 
@@ -59,8 +82,8 @@ impl Message {
         Self {
             role: "tool".into(),
             content: Some(content.into()),
-            tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            ..Default::default()
         }
     }
 }
@@ -76,6 +99,13 @@ pub struct Usage {
     pub total_tokens: u64,
     #[serde(default)]
     pub requests: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    /// Prompt tokens reported by the most recent LLM request (for context-window compaction).
+    #[serde(default)]
+    pub last_prompt_tokens: u64,
 }
 
 impl Usage {
@@ -88,6 +118,11 @@ impl Usage {
         self.completion_tokens += other.completion_tokens;
         self.total_tokens += other.total_tokens;
         self.requests += other.requests;
+        self.cache_read_tokens += other.cache_read_tokens;
+        self.cache_creation_tokens += other.cache_creation_tokens;
+        if other.last_prompt_tokens > 0 {
+            self.last_prompt_tokens = other.last_prompt_tokens;
+        }
     }
 }
 

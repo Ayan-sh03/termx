@@ -116,6 +116,43 @@ pub fn format_tool_end(output: &str, is_error: bool) -> String {
         .join("\n")
 }
 
+/// Format a streaming reasoning/thinking delta in dim italic when color is enabled.
+pub fn format_reasoning_delta(text: &str) -> String {
+    paint(text, "2;3")
+}
+
+/// Format live bash stdout/stderr output lines cleanly indented with a dim bar.
+pub fn format_stream_chunk(chunk: &str) -> String {
+    if chunk.is_empty() {
+        return String::new();
+    }
+    let prefix = dim("  │ ");
+    let trailing_newline = chunk.ends_with('\n');
+    let mut out = chunk
+        .lines()
+        .map(|line| format!("{}{}", prefix, line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    out
+}
+
+/// Format a compact subagent activity event line.
+pub fn format_subagent_event(label: &str, detail: &str) -> String {
+    if detail.is_empty() {
+        format!("  {} {}", dim("↳"), cyan(format!("[{}]", label)))
+    } else {
+        format!(
+            "  {} {} {}",
+            dim("↳"),
+            cyan(format!("[{}]", label)),
+            dim(detail)
+        )
+    }
+}
+
 /// Summarise tool arguments for the console.
 pub fn args_summary(name: &str, args: &serde_json::Value) -> String {
     let get = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("");
@@ -201,6 +238,46 @@ pub fn format_usage(usage: &crate::types::Usage) -> String {
         "{} in / {} out / {} total ({} requests)",
         usage.prompt_tokens, usage.completion_tokens, usage.total_tokens, usage.requests
     )
+}
+
+/// Format token usage including optional prompt-cache counters and context utilization percentage.
+#[allow(clippy::too_many_arguments)]
+pub fn format_usage_detailed(
+    prompt: u64,
+    completion: u64,
+    total: u64,
+    requests: u64,
+    cache_read: u64,
+    cache_write: u64,
+    context_pct: Option<u8>,
+) -> String {
+    if prompt == 0
+        && completion == 0
+        && total == 0
+        && requests == 0
+        && cache_read == 0
+        && cache_write == 0
+    {
+        return "n/a".to_string();
+    }
+    let mut out = format!(
+        "{} in / {} out / {} total ({} requests)",
+        prompt, completion, total, requests
+    );
+    if cache_read > 0 || cache_write > 0 {
+        let mut cache_parts = Vec::new();
+        if cache_read > 0 {
+            cache_parts.push(format!("{} read", cache_read));
+        }
+        if cache_write > 0 {
+            cache_parts.push(format!("{} write", cache_write));
+        }
+        out.push_str(&format!(" · cache {}", cache_parts.join(" / ")));
+    }
+    if let Some(pct) = context_pct {
+        out.push_str(&format!(" · ctx {}%", pct));
+    }
+    out
 }
 
 pub fn clear_screen() {

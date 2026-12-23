@@ -11,6 +11,8 @@ pub struct CustomAgent {
     pub system_prompt: String,
     pub permission: Option<PermissionMode>,
     pub tools: Option<Vec<String>>,
+    pub profile: Option<String>,
+    pub model: Option<String>,
     pub path: PathBuf,
 }
 
@@ -112,6 +114,14 @@ fn load_file(path: &Path, name: &str) -> Result<CustomAgent, String> {
             .collect::<Vec<_>>()
     });
     let tools = tools.filter(|list| !list.is_empty());
+    let profile = meta
+        .get("profile")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let model = meta
+        .get("model")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     if body.trim().is_empty() {
         return Err(format!("agent '{}' has an empty system prompt", name));
     }
@@ -121,6 +131,8 @@ fn load_file(path: &Path, name: &str) -> Result<CustomAgent, String> {
         system_prompt: body.trim().to_string(),
         permission,
         tools,
+        profile,
+        model,
         path: path.to_path_buf(),
     })
 }
@@ -180,7 +192,7 @@ mod tests {
         fs::create_dir_all(&agents).unwrap();
         fs::write(
             agents.join("reviewer.md"),
-            "---\ndescription: Review code\npermission-mode: readonly\ntools: read_file, grep\n---\n\nYou review code.\n",
+            "---\ndescription: Review code\npermission-mode: readonly\ntools: read_file, grep\nprofile: oracle\nmodel: claude-sonnet-4-5\n---\n\nYou review code.\n",
         )
         .unwrap();
         let list = list(dir.path());
@@ -192,7 +204,24 @@ mod tests {
             agent.tools,
             Some(vec!["read_file".to_string(), "grep".to_string()])
         );
+        assert_eq!(agent.profile.as_deref(), Some("oracle"));
+        assert_eq!(agent.model.as_deref(), Some("claude-sonnet-4-5"));
         assert!(agent.system_prompt.contains("You review code."));
+    }
+
+    #[test]
+    fn empty_profile_and_model_become_none() {
+        let dir = TempDir::new().unwrap();
+        let agents = dir.path().join(".termx").join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("helper.md"),
+            "---\ndescription: Helper\nprofile: \"\"\nmodel:   \n---\n\nYou help.\n",
+        )
+        .unwrap();
+        let agent = load(dir.path(), "helper").unwrap();
+        assert_eq!(agent.profile, None);
+        assert_eq!(agent.model, None);
     }
 
     #[test]

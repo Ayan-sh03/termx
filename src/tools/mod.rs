@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +23,7 @@ pub use self::glob::glob_files;
 pub use self::grep::{GrepOptions, grep, search_in_files};
 pub use self::insert_in_file::insert_in_file;
 pub use self::list_dir::{list_dir, list_dir_checked};
-pub use self::read_file::read_file;
+pub use self::read_file::{FileStamp, file_stamp, read_file};
 #[allow(unused_imports)]
 pub use self::run_shell::run_shell;
 pub use self::webfetch::webfetch;
@@ -59,12 +59,16 @@ pub struct ToolContext {
     pub denied_commands: Vec<String>,
     pub disabled_tools: Vec<String>,
     pub read_files: HashSet<String>,
+    pub read_stamps: HashMap<String, FileStamp>,
     pub todos: Vec<Todo>,
     pub permissions: Permissions,
     pub snapshots: Option<Arc<std::sync::Mutex<SnapshotStore>>>,
     pub project_root: PathBuf,
     pub llm: Option<Arc<dyn LlmClientTrait + Send + Sync>>,
+    pub role_llms: HashMap<String, Arc<dyn LlmClientTrait + Send + Sync>>,
     pub mcp: Option<Arc<std::sync::Mutex<McpManager>>>,
+    pub sink: Option<crate::agent::EventSink>,
+    pub stream_bash: bool,
     pub max_steps: usize,
     pub step_timeout: Duration,
     pub compact_threshold_chars: usize,
@@ -238,6 +242,20 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
                 .unwrap_or(false);
             if background {
                 from_result(bash_background(command, &ctx.denied_commands))
+            } else if ctx.stream_bash
+                && let Some(sink) = &ctx.sink
+            {
+                let sink = sink.clone();
+                let handler: bash::BashChunkHandler = Arc::new(move |chunk: &str| {
+                    (sink)(crate::agent::AgentEvent::ToolOutput {
+                        name: "bash".to_string(),
+                        chunk: chunk.to_string(),
+                    });
+                });
+                from_result(
+                    bash::bash_streaming(command, timeout, &ctx.denied_commands, Some(handler))
+                        .await,
+                )
             } else {
                 from_result(bash(command, timeout, &ctx.denied_commands).await)
             }
@@ -257,22 +275,32 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
             if patch.trim().is_empty() {
                 ToolOutcome::error("apply_patch requires patch text")
             } else {
-                let mut blocked = None;
+                let mut blocked: Option<String> = None;
                 for path in affected_paths(patch) {
                     if Path::new(&path).exists() {
                         let normalized = normalize_path(&path);
                         if !ctx.read_files.contains(&normalized) && !ctx.read_files.contains(&path)
                         {
-                            blocked = Some(path);
+                            blocked = Some(format!(
+                                "Policy: read '{}' before patching it. Call read_file first.",
+                                path
+                            ));
+                            break;
+                        }
+                        if let Some(recorded) = ctx.read_stamps.get(&normalized)
+                            && let Some(current) = file_stamp(&path)
+                            && current != *recorded
+                        {
+                            blocked = Some(format!(
+                                "Policy: '{}' changed on disk since you last read it. Call read_file again before editing.",
+                                path
+                            ));
                             break;
                         }
                     }
                 }
                 match blocked {
-                    Some(path) => ToolOutcome::error(format!(
-                        "Policy: read '{}' before patching it. Call read_file first.",
-                        path
-                    )),
+                    Some(err) => ToolOutcome::error(err),
                     None => from_result(apply_patch(patch)),
                 }
             }
@@ -296,7 +324,12 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
         "ask_user" => ask_user(args, ctx).await,
         "ask_orackle" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            from_result(ask_orackle(query, Some(&ctx.model), ctx.llm.clone()).await)
+            let oracle_llm = ctx
+                .role_llms
+                .get("oracle")
+                .cloned()
+                .or_else(|| ctx.llm.clone());
+            from_result(ask_orackle(query, Some(&ctx.model), oracle_llm).await)
         }
         "search_tools" => execute_codemode_search(args, ctx),
         "execute_nu" => execute_codemode_nu(args, ctx).await,
@@ -387,14 +420,22 @@ fn enforce_read_before_write(path: &str, ctx: &ToolContext) -> Result<(), String
         return Ok(());
     }
     let normalized = normalize_path(path);
-    if ctx.read_files.contains(&normalized) || ctx.read_files.contains(path) {
-        Ok(())
-    } else {
-        Err(format!(
+    if !ctx.read_files.contains(&normalized) && !ctx.read_files.contains(path) {
+        return Err(format!(
             "Policy: read '{}' before writing it. Call read_file first.",
             path
-        ))
+        ));
     }
+    if let Some(recorded) = ctx.read_stamps.get(&normalized)
+        && let Some(current) = file_stamp(path)
+        && current != *recorded
+    {
+        return Err(format!(
+            "Policy: '{}' changed on disk since you last read it. Call read_file again before editing.",
+            path
+        ));
+    }
+    Ok(())
 }
 
 fn todo_write(args: &Value) -> ToolOutcome {

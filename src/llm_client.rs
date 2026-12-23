@@ -63,6 +63,9 @@ pub struct LlmClient {
     usage: Arc<Mutex<Usage>>,
     api: ApiFlavor,
     max_output_tokens: u32,
+    reasoning_effort: Option<String>,
+    thinking_budget_tokens: Option<u32>,
+    prompt_cache: bool,
 }
 
 impl LlmClient {
@@ -95,6 +98,9 @@ impl LlmClient {
             usage: Arc::new(Mutex::new(Usage::default())),
             api: ApiFlavor::Chat,
             max_output_tokens: 8192,
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+            prompt_cache: true,
         })
     }
 
@@ -106,6 +112,42 @@ impl LlmClient {
     pub fn with_max_output_tokens(mut self, tokens: u32) -> Self {
         self.max_output_tokens = tokens.clamp(1, 128_000);
         self
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort = effort
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
+    pub fn with_thinking_budget(mut self, budget: Option<u32>) -> Self {
+        self.thinking_budget_tokens = budget;
+        self
+    }
+
+    pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
+        self.prompt_cache = enabled;
+        self
+    }
+
+    fn resolved_thinking_budget(&self) -> Option<u32> {
+        if let Some(budget) = self.thinking_budget_tokens {
+            return (budget >= 1024).then_some(budget);
+        }
+        match self.reasoning_effort.as_deref() {
+            Some("low") => Some(2048),
+            Some("medium") => Some(8192),
+            Some("high") => Some(16384),
+            _ => None,
+        }
+    }
+
+    fn active_reasoning_effort(&self) -> Option<&str> {
+        match self.reasoning_effort.as_deref() {
+            Some(effort) if effort != "off" && effort != "none" => Some(effort),
+            _ => None,
+        }
     }
 
     fn endpoint(&self) -> String {
@@ -129,11 +171,25 @@ impl LlmClient {
         self.usage.lock().map(|u| u.clone()).unwrap_or_default()
     }
 
-    fn record_usage(&self, prompt: u64, completion: u64, total: u64) {
+    fn record_usage(
+        &self,
+        prompt: u64,
+        completion: u64,
+        total: u64,
+        cache_read: u64,
+        cache_creation: u64,
+    ) {
+        let last_prompt = match self.api {
+            ApiFlavor::Messages => prompt + cache_read + cache_creation,
+            ApiFlavor::Chat | ApiFlavor::Responses => prompt,
+        };
         if let Ok(mut usage) = self.usage.lock() {
             usage.prompt_tokens += prompt;
             usage.completion_tokens += completion;
             usage.total_tokens += total;
+            usage.cache_read_tokens += cache_read;
+            usage.cache_creation_tokens += cache_creation;
+            usage.last_prompt_tokens = last_prompt;
             usage.requests += 1;
         }
     }
@@ -145,6 +201,115 @@ impl LlmClient {
             .unwrap_or_else(|_| "unknown".to_string())
     }
 
+    fn build_chat_body(&self, messages: &[Message], tools: Option<&Value>, stream: bool) -> Value {
+        let mut body = json!({
+            "model": self.model_name(),
+            "messages": chat_messages_json(messages),
+            "stream": stream,
+        });
+        if let Some(tools) = tools
+            && !tools.as_array().is_some_and(|list| list.is_empty())
+        {
+            body["tools"] = tools.clone();
+        }
+        if let Some(temp) = self.temperature {
+            body["temperature"] = json!(temp);
+        }
+        if let Some(effort) = self.active_reasoning_effort() {
+            body["reasoning_effort"] = json!(effort);
+        }
+        body
+    }
+
+    fn build_anthropic_body(
+        &self,
+        messages: &[Message],
+        tools: Option<&Value>,
+        stream: bool,
+    ) -> Value {
+        let (system, mut converted) = anthropic_messages(messages);
+        if self.prompt_cache {
+            apply_anthropic_message_cache_control(&mut converted);
+        }
+
+        let budget = self.resolved_thinking_budget();
+        let max_tokens = match budget {
+            Some(b) => self.max_output_tokens.max(b.saturating_add(1024)),
+            None => self.max_output_tokens,
+        };
+
+        let mut body = json!({
+            "model": self.model_name(),
+            "max_tokens": max_tokens,
+            "messages": converted,
+            "stream": stream,
+        });
+
+        if let Some(system_text) = system {
+            body["system"] = if self.prompt_cache {
+                json!([{
+                    "type": "text",
+                    "text": system_text,
+                    "cache_control": {"type": "ephemeral"},
+                }])
+            } else {
+                json!(system_text)
+            };
+        }
+
+        if let Some(tools) = tools {
+            let mut tool_list = anthropic_tools(tools);
+            if self.prompt_cache
+                && let Some(last) = tool_list.last_mut()
+                && let Some(obj) = last.as_object_mut()
+            {
+                obj.insert("cache_control".to_string(), json!({"type": "ephemeral"}));
+            }
+            if !tool_list.is_empty() {
+                body["tools"] = Value::Array(tool_list);
+            }
+        }
+
+        if let Some(b) = budget {
+            body["thinking"] = json!({
+                "type": "enabled",
+                "budget_tokens": b,
+            });
+        } else if let Some(temp) = self.temperature {
+            body["temperature"] = json!(temp);
+        }
+
+        body
+    }
+
+    fn build_responses_body(
+        &self,
+        messages: &[Message],
+        tools: Option<&Value>,
+        stream: bool,
+    ) -> Value {
+        let mut body = json!({
+            "model": self.model_name(),
+            "input": responses_input(messages),
+            "stream": stream,
+            "store": false,
+            "max_output_tokens": self.max_output_tokens,
+        });
+        if let Some(tools) = tools {
+            let tool_list = responses_tools(tools);
+            if !tool_list.is_empty() {
+                body["tools"] = Value::Array(tool_list);
+            }
+        }
+        if let Some(temp) = self.temperature {
+            body["temperature"] = json!(temp);
+        }
+        if let Some(effort) = self.active_reasoning_effort() {
+            body["reasoning"] = json!({"effort": effort});
+        }
+        body
+    }
+
     async fn chat_stream(
         &self,
         messages: &[Message],
@@ -152,17 +317,7 @@ impl LlmClient {
         on_delta: DeltaHandler,
     ) -> Result<Message> {
         let url = self.endpoint();
-        let mut body = json!({
-            "model": self.model_name(),
-            "messages": messages,
-            "stream": true,
-        });
-        if !tools.as_array().is_some_and(|list| list.is_empty()) {
-            body["tools"] = tools.clone();
-        }
-        if let Some(temp) = self.temperature {
-            body["temperature"] = json!(temp);
-        }
+        let body = self.build_chat_body(messages, Some(tools), true);
 
         let resp = self
             .auth_request(self.http.post(&url))
@@ -187,11 +342,13 @@ impl LlmClient {
         let mut stream = resp.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         let mut content = String::new();
+        let mut reasoning = String::new();
         let mut tool_calls: HashMap<usize, ToolCall> = HashMap::new();
         let mut saw_usage = false;
         let mut prompt_tokens = 0u64;
         let mut completion_tokens = 0u64;
         let mut total_tokens = 0u64;
+        let mut cache_read_tokens = 0u64;
         let mut finished = false;
 
         'outer: while let Some(chunk) = stream.next().await {
@@ -249,6 +406,11 @@ impl LlmClient {
                         .get("total_tokens")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(completion_tokens + prompt_tokens);
+                    cache_read_tokens = usage
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(cache_read_tokens);
                 }
 
                 if finished {
@@ -262,6 +424,14 @@ impl LlmClient {
                     continue;
                 };
                 let delta = &choice["delta"];
+                if let Some(text) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(|v| v.as_str())
+                    && !text.is_empty()
+                {
+                    reasoning.push_str(text);
+                }
                 if let Some(text) = delta.get("content").and_then(|v| v.as_str())
                     && !text.is_empty()
                 {
@@ -307,7 +477,7 @@ impl LlmClient {
             }
         }
 
-        if content.is_empty() && tool_calls.is_empty() {
+        if content.is_empty() && tool_calls.is_empty() && reasoning.is_empty() {
             anyhow::bail!("provider returned an empty response (no content, no tool calls)");
         }
 
@@ -318,8 +488,12 @@ impl LlmClient {
             } else {
                 Some(content)
             },
-            tool_calls: None,
-            tool_call_id: None,
+            reasoning: if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            },
+            ..Default::default()
         };
         if !tool_calls.is_empty() {
             let mut calls: Vec<(usize, ToolCall)> = tool_calls.into_iter().collect();
@@ -337,17 +511,24 @@ impl LlmClient {
         }
 
         if saw_usage {
-            self.record_usage(prompt_tokens, completion_tokens, total_tokens);
+            self.record_usage(
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                cache_read_tokens,
+                0,
+            );
         } else {
             let prompt_chars: usize = messages
                 .iter()
                 .map(|m| m.content.as_deref().map(str::len).unwrap_or(0))
                 .sum();
-            let completion_chars = message.content.as_deref().map(str::len).unwrap_or(0);
+            let completion_chars = message.content.as_deref().map(str::len).unwrap_or(0)
+                + message.reasoning.as_deref().map(str::len).unwrap_or(0);
             let approx = |n: usize| (n as u64) / 4;
             let prompt = approx(prompt_chars);
             let completion = approx(completion_chars);
-            self.record_usage(prompt, completion, prompt + completion);
+            self.record_usage(prompt, completion, prompt + completion, 0, 0);
         }
 
         Ok(message)
@@ -359,19 +540,7 @@ impl LlmClient {
         tools: Option<&Value>,
     ) -> Result<Message> {
         let url = self.endpoint();
-        let mut body = json!({
-            "model": self.model_name(),
-            "messages": messages,
-            "stream": false,
-        });
-        if let Some(tools) = tools
-            && !tools.as_array().is_some_and(|list| list.is_empty())
-        {
-            body["tools"] = tools.clone();
-        }
-        if let Some(temp) = self.temperature {
-            body["temperature"] = json!(temp);
-        }
+        let body = self.build_chat_body(messages, tools, false);
 
         let resp = self
             .auth_request(self.http.post(&url))
@@ -406,9 +575,13 @@ impl LlmClient {
                 .get("total_tokens")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(prompt + completion);
-            self.record_usage(prompt, completion, total);
+            let cache_read = usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            self.record_usage(prompt, completion, total, cache_read, 0);
         } else {
-            self.record_usage(0, 0, 0);
+            self.record_usage(0, 0, 0, 0, 0);
         }
 
         let choice = value
@@ -433,6 +606,12 @@ impl LlmClient {
             }
             _ => None,
         };
+        let reasoning = message
+            .get("reasoning_content")
+            .or_else(|| message.get("reasoning"))
+            .and_then(|v| v.as_str())
+            .filter(|text| !text.is_empty())
+            .map(|text| text.to_string());
         let tool_calls = message
             .get("tool_calls")
             .and_then(|v| v.as_array())
@@ -474,7 +653,8 @@ impl LlmClient {
                 .to_string(),
             content,
             tool_calls,
-            tool_call_id: None,
+            reasoning,
+            ..Default::default()
         })
     }
 
@@ -509,23 +689,7 @@ impl LlmClient {
         tools: &Value,
         on_delta: DeltaHandler,
     ) -> Result<Message> {
-        let (system, converted) = anthropic_messages(messages);
-        let mut body = json!({
-            "model": self.model_name(),
-            "max_tokens": self.max_output_tokens,
-            "messages": converted,
-            "stream": true,
-        });
-        if let Some(system) = system {
-            body["system"] = json!(system);
-        }
-        let tool_list = anthropic_tools(tools);
-        if !tool_list.is_empty() {
-            body["tools"] = Value::Array(tool_list);
-        }
-        if let Some(temp) = self.temperature {
-            body["temperature"] = json!(temp);
-        }
+        let body = self.build_anthropic_body(messages, Some(tools), true);
 
         let resp = self
             .auth_request(self.http.post(self.endpoint()))
@@ -548,10 +712,14 @@ impl LlmClient {
         let mut stream = resp.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut reasoning_signature = String::new();
         let mut calls: std::collections::BTreeMap<u64, ToolCall> =
             std::collections::BTreeMap::new();
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
+        let mut cache_read_tokens = 0u64;
+        let mut cache_creation_tokens = 0u64;
         let mut saw_usage = false;
 
         'outer: while let Some(chunk) = stream.next().await {
@@ -590,6 +758,14 @@ impl LlmClient {
                                 .get("input_tokens")
                                 .and_then(|v| v.as_u64())
                                 .unwrap_or(input_tokens);
+                            cache_read_tokens = usage
+                                .get("cache_read_input_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(cache_read_tokens);
+                            cache_creation_tokens = usage
+                                .get("cache_creation_input_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(cache_creation_tokens);
                             saw_usage = true;
                         }
                     }
@@ -603,6 +779,18 @@ impl LlmClient {
                                 {
                                     content.push_str(text);
                                     on_delta(text);
+                                }
+                            }
+                            "thinking" => {
+                                if let Some(text) = block.get("thinking").and_then(|v| v.as_str())
+                                    && !text.is_empty()
+                                {
+                                    reasoning.push_str(text);
+                                }
+                                if let Some(sig) = block.get("signature").and_then(|v| v.as_str())
+                                    && !sig.is_empty()
+                                {
+                                    reasoning_signature.push_str(sig);
                                 }
                             }
                             "tool_use" => {
@@ -630,16 +818,60 @@ impl LlmClient {
                     "content_block_delta" => {
                         let index = event.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
                         let delta = &event["delta"];
-                        if let Some(text) = delta.get("text").and_then(|v| v.as_str())
-                            && !text.is_empty()
-                        {
-                            content.push_str(text);
-                            on_delta(text);
-                        } else if let Some(json) =
-                            delta.get("partial_json").and_then(|v| v.as_str())
-                            && let Some(call) = calls.get_mut(&index)
-                        {
-                            call.function.arguments.push_str(json);
+                        match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                            "thinking_delta" => {
+                                if let Some(text) = delta.get("thinking").and_then(|v| v.as_str())
+                                    && !text.is_empty()
+                                {
+                                    reasoning.push_str(text);
+                                }
+                            }
+                            "signature_delta" => {
+                                if let Some(sig) = delta.get("signature").and_then(|v| v.as_str())
+                                    && !sig.is_empty()
+                                {
+                                    reasoning_signature.push_str(sig);
+                                }
+                            }
+                            "text_delta" => {
+                                if let Some(text) = delta.get("text").and_then(|v| v.as_str())
+                                    && !text.is_empty()
+                                {
+                                    content.push_str(text);
+                                    on_delta(text);
+                                }
+                            }
+                            "input_json_delta" => {
+                                if let Some(json) =
+                                    delta.get("partial_json").and_then(|v| v.as_str())
+                                    && let Some(call) = calls.get_mut(&index)
+                                {
+                                    call.function.arguments.push_str(json);
+                                }
+                            }
+                            _ => {
+                                if let Some(text) = delta.get("text").and_then(|v| v.as_str())
+                                    && !text.is_empty()
+                                {
+                                    content.push_str(text);
+                                    on_delta(text);
+                                } else if let Some(json) =
+                                    delta.get("partial_json").and_then(|v| v.as_str())
+                                    && let Some(call) = calls.get_mut(&index)
+                                {
+                                    call.function.arguments.push_str(json);
+                                } else if let Some(text) =
+                                    delta.get("thinking").and_then(|v| v.as_str())
+                                    && !text.is_empty()
+                                {
+                                    reasoning.push_str(text);
+                                } else if let Some(sig) =
+                                    delta.get("signature").and_then(|v| v.as_str())
+                                    && !sig.is_empty()
+                                {
+                                    reasoning_signature.push_str(sig);
+                                }
+                            }
                         }
                     }
                     "message_delta" => {
@@ -648,6 +880,14 @@ impl LlmClient {
                                 .get("output_tokens")
                                 .and_then(|v| v.as_u64())
                                 .unwrap_or(output_tokens);
+                            cache_read_tokens = usage
+                                .get("cache_read_input_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(cache_read_tokens);
+                            cache_creation_tokens = usage
+                                .get("cache_creation_input_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(cache_creation_tokens);
                             saw_usage = true;
                         }
                     }
@@ -657,10 +897,18 @@ impl LlmClient {
             }
         }
 
-        if content.is_empty() && calls.is_empty() {
+        if content.is_empty() && calls.is_empty() && reasoning.is_empty() {
             anyhow::bail!("provider returned an empty response (no content, no tool calls)");
         }
-        self.finish_usage(messages, &content, saw_usage, input_tokens, output_tokens);
+        self.finish_usage(
+            messages,
+            &content,
+            saw_usage,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+        );
         let mut message = Message {
             role: "assistant".to_string(),
             content: if content.is_empty() {
@@ -668,8 +916,17 @@ impl LlmClient {
             } else {
                 Some(content)
             },
-            tool_calls: None,
-            tool_call_id: None,
+            reasoning: if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            },
+            reasoning_signature: if reasoning_signature.is_empty() {
+                None
+            } else {
+                Some(reasoning_signature)
+            },
+            ..Default::default()
         };
         if !calls.is_empty() {
             message.tool_calls = Some(finalize_calls(calls.into_values().collect()));
@@ -682,25 +939,7 @@ impl LlmClient {
         messages: &[Message],
         tools: Option<&Value>,
     ) -> Result<Message> {
-        let (system, converted) = anthropic_messages(messages);
-        let mut body = json!({
-            "model": self.model_name(),
-            "max_tokens": self.max_output_tokens,
-            "messages": converted,
-            "stream": false,
-        });
-        if let Some(system) = system {
-            body["system"] = json!(system);
-        }
-        if let Some(tools) = tools {
-            let tool_list = anthropic_tools(tools);
-            if !tool_list.is_empty() {
-                body["tools"] = Value::Array(tool_list);
-            }
-        }
-        if let Some(temp) = self.temperature {
-            body["temperature"] = json!(temp);
-        }
+        let body = self.build_anthropic_body(messages, tools, false);
 
         let resp = self
             .auth_request(self.http.post(self.endpoint()))
@@ -727,6 +966,8 @@ impl LlmClient {
             );
         }
         let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut reasoning_signature = String::new();
         let mut calls = Vec::new();
         for block in value
             .get("content")
@@ -738,6 +979,14 @@ impl LlmClient {
                 "text" => {
                     if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
                         content.push_str(text);
+                    }
+                }
+                "thinking" => {
+                    if let Some(text) = block.get("thinking").and_then(|v| v.as_str()) {
+                        reasoning.push_str(text);
+                    }
+                    if let Some(sig) = block.get("signature").and_then(|v| v.as_str()) {
+                        reasoning_signature.push_str(sig);
                     }
                 }
                 "tool_use" => {
@@ -766,7 +1015,7 @@ impl LlmClient {
                 _ => {}
             }
         }
-        if content.is_empty() && calls.is_empty() {
+        if content.is_empty() && calls.is_empty() && reasoning.is_empty() {
             anyhow::bail!("provider returned an empty response (no content, no tool calls)");
         }
         let input = value
@@ -777,7 +1026,23 @@ impl LlmClient {
             .pointer("/usage/output_tokens")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        self.finish_usage(messages, &content, input > 0 || output > 0, input, output);
+        let cache_read = value
+            .pointer("/usage/cache_read_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_creation = value
+            .pointer("/usage/cache_creation_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        self.finish_usage(
+            messages,
+            &content,
+            input > 0 || output > 0 || cache_read > 0 || cache_creation > 0,
+            input,
+            output,
+            cache_read,
+            cache_creation,
+        );
         Ok(Message {
             role: "assistant".to_string(),
             content: if content.is_empty() {
@@ -790,7 +1055,17 @@ impl LlmClient {
             } else {
                 Some(finalize_calls(calls))
             },
-            tool_call_id: None,
+            reasoning: if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            },
+            reasoning_signature: if reasoning_signature.is_empty() {
+                None
+            } else {
+                Some(reasoning_signature)
+            },
+            ..Default::default()
         })
     }
 
@@ -800,20 +1075,7 @@ impl LlmClient {
         tools: &Value,
         on_delta: DeltaHandler,
     ) -> Result<Message> {
-        let mut body = json!({
-            "model": self.model_name(),
-            "input": responses_input(messages),
-            "stream": true,
-            "store": false,
-            "max_output_tokens": self.max_output_tokens,
-        });
-        let tool_list = responses_tools(tools);
-        if !tool_list.is_empty() {
-            body["tools"] = Value::Array(tool_list);
-        }
-        if let Some(temp) = self.temperature {
-            body["temperature"] = json!(temp);
-        }
+        let body = self.build_responses_body(messages, Some(tools), true);
 
         let resp = self
             .auth_request(self.http.post(self.endpoint()))
@@ -836,12 +1098,14 @@ impl LlmClient {
         let mut stream = resp.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         let mut content = String::new();
+        let mut reasoning = String::new();
         let mut calls: std::collections::BTreeMap<String, ToolCall> =
             std::collections::BTreeMap::new();
         let mut keys: Vec<String> = Vec::new();
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut total_tokens = 0u64;
+        let mut cache_read_tokens = 0u64;
         let mut saw_usage = false;
 
         'outer: while let Some(chunk) = stream.next().await {
@@ -874,6 +1138,13 @@ impl LlmClient {
                         {
                             content.push_str(text);
                             on_delta(text);
+                        }
+                    }
+                    "response.reasoning_summary_text.delta" => {
+                        if let Some(text) = event.get("delta").and_then(|v| v.as_str())
+                            && !text.is_empty()
+                        {
+                            reasoning.push_str(text);
                         }
                     }
                     "response.output_item.added" => {
@@ -925,34 +1196,42 @@ impl LlmClient {
                         }
                     }
                     "response.output_item.done" => {
-                        if let Some(item) = event.get("item")
-                            && item.get("type").and_then(|v| v.as_str()) == Some("function_call")
-                        {
-                            let key = response_item_key(item);
-                            let call = calls.entry(key.clone()).or_insert_with(|| ToolCall {
-                                id: String::new(),
-                                call_type: "function".to_string(),
-                                function: FunctionCall {
-                                    name: String::new(),
-                                    arguments: String::new(),
-                                },
-                            });
-                            if let Some(id) = item
-                                .get("call_id")
-                                .or_else(|| item.get("id"))
-                                .and_then(|v| v.as_str())
-                            {
-                                call.id = id.to_string();
-                            }
-                            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                                call.function.name = name.to_string();
-                            }
-                            if let Some(arguments) = item.get("arguments").and_then(|v| v.as_str())
-                            {
-                                call.function.arguments = arguments.to_string();
-                            }
-                            if !keys.contains(&key) {
-                                keys.push(key);
+                        if let Some(item) = event.get("item") {
+                            match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                                "function_call" => {
+                                    let key = response_item_key(item);
+                                    let call =
+                                        calls.entry(key.clone()).or_insert_with(|| ToolCall {
+                                            id: String::new(),
+                                            call_type: "function".to_string(),
+                                            function: FunctionCall {
+                                                name: String::new(),
+                                                arguments: String::new(),
+                                            },
+                                        });
+                                    if let Some(id) = item
+                                        .get("call_id")
+                                        .or_else(|| item.get("id"))
+                                        .and_then(|v| v.as_str())
+                                    {
+                                        call.id = id.to_string();
+                                    }
+                                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                                        call.function.name = name.to_string();
+                                    }
+                                    if let Some(arguments) =
+                                        item.get("arguments").and_then(|v| v.as_str())
+                                    {
+                                        call.function.arguments = arguments.to_string();
+                                    }
+                                    if !keys.contains(&key) {
+                                        keys.push(key);
+                                    }
+                                }
+                                "reasoning" if reasoning.is_empty() => {
+                                    extract_reasoning_summary(item, &mut reasoning);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -971,16 +1250,32 @@ impl LlmClient {
                                     .get("total_tokens")
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(output_tokens + input_tokens);
+                                cache_read_tokens = usage
+                                    .pointer("/input_tokens_details/cached_tokens")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(cache_read_tokens);
                                 saw_usage = true;
                             }
                             if content.is_empty() && calls.is_empty() {
                                 consume_responses_output(
                                     response.get("output"),
                                     &mut content,
+                                    &mut reasoning,
                                     &mut calls,
                                     &mut keys,
                                     &on_delta,
                                 );
+                            } else if reasoning.is_empty()
+                                && let Some(items) =
+                                    response.get("output").and_then(|v| v.as_array())
+                            {
+                                for item in items {
+                                    if item.get("type").and_then(|v| v.as_str())
+                                        == Some("reasoning")
+                                    {
+                                        extract_reasoning_summary(item, &mut reasoning);
+                                    }
+                                }
                             }
                         }
                     }
@@ -995,7 +1290,7 @@ impl LlmClient {
             }
         }
 
-        if content.is_empty() && calls.is_empty() {
+        if content.is_empty() && calls.is_empty() && reasoning.is_empty() {
             anyhow::bail!("provider returned an empty response (no content, no tool calls)");
         }
         self.finish_usage(
@@ -1008,6 +1303,8 @@ impl LlmClient {
             } else {
                 output_tokens
             },
+            cache_read_tokens,
+            0,
         );
         let mut message = Message {
             role: "assistant".to_string(),
@@ -1016,8 +1313,12 @@ impl LlmClient {
             } else {
                 Some(content)
             },
-            tool_calls: None,
-            tool_call_id: None,
+            reasoning: if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            },
+            ..Default::default()
         };
         if !calls.is_empty() {
             let ordered: Vec<ToolCall> = keys
@@ -1034,22 +1335,7 @@ impl LlmClient {
         messages: &[Message],
         tools: Option<&Value>,
     ) -> Result<Message> {
-        let mut body = json!({
-            "model": self.model_name(),
-            "input": responses_input(messages),
-            "stream": false,
-            "store": false,
-            "max_output_tokens": self.max_output_tokens,
-        });
-        if let Some(tools) = tools {
-            let tool_list = responses_tools(tools);
-            if !tool_list.is_empty() {
-                body["tools"] = Value::Array(tool_list);
-            }
-        }
-        if let Some(temp) = self.temperature {
-            body["temperature"] = json!(temp);
-        }
+        let body = self.build_responses_body(messages, tools, false);
 
         let resp = self
             .auth_request(self.http.post(self.endpoint()))
@@ -1076,12 +1362,14 @@ impl LlmClient {
             );
         }
         let mut content = String::new();
+        let mut reasoning = String::new();
         let mut calls = std::collections::BTreeMap::new();
         let mut keys = Vec::new();
         let noop: DeltaHandler = Arc::new(|_: &str| {});
         consume_responses_output(
             value.get("output"),
             &mut content,
+            &mut reasoning,
             &mut calls,
             &mut keys,
             &noop,
@@ -1092,7 +1380,7 @@ impl LlmClient {
         {
             content.push_str(text);
         }
-        if content.is_empty() && calls.is_empty() {
+        if content.is_empty() && calls.is_empty() && reasoning.is_empty() {
             anyhow::bail!("provider returned an empty response (no content, no tool calls)");
         }
         let input = value
@@ -1103,7 +1391,19 @@ impl LlmClient {
             .pointer("/usage/output_tokens")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        self.finish_usage(messages, &content, input > 0 || output > 0, input, output);
+        let cache_read = value
+            .pointer("/usage/input_tokens_details/cached_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        self.finish_usage(
+            messages,
+            &content,
+            input > 0 || output > 0 || cache_read > 0,
+            input,
+            output,
+            cache_read,
+            0,
+        );
         let ordered: Vec<ToolCall> = keys
             .into_iter()
             .filter_map(|key| calls.remove(&key))
@@ -1120,10 +1420,16 @@ impl LlmClient {
             } else {
                 Some(finalize_calls(ordered))
             },
-            tool_call_id: None,
+            reasoning: if reasoning.is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            },
+            ..Default::default()
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_usage(
         &self,
         messages: &[Message],
@@ -1131,12 +1437,22 @@ impl LlmClient {
         saw_usage: bool,
         prompt_tokens: u64,
         completion_tokens: u64,
+        cache_read_tokens: u64,
+        cache_creation_tokens: u64,
     ) {
         if saw_usage {
+            let total = match self.api {
+                ApiFlavor::Messages => {
+                    prompt_tokens + cache_read_tokens + cache_creation_tokens + completion_tokens
+                }
+                ApiFlavor::Chat | ApiFlavor::Responses => prompt_tokens + completion_tokens,
+            };
             self.record_usage(
                 prompt_tokens,
                 completion_tokens,
-                prompt_tokens + completion_tokens,
+                total,
+                cache_read_tokens,
+                cache_creation_tokens,
             );
         } else {
             let prompt_chars: usize = messages
@@ -1145,7 +1461,7 @@ impl LlmClient {
                 .sum();
             let prompt = (prompt_chars as u64) / 4;
             let completion = (output.len() as u64) / 4;
-            self.record_usage(prompt, completion, prompt + completion);
+            self.record_usage(prompt, completion, prompt + completion, 0, 0);
         }
     }
 
@@ -1280,6 +1596,76 @@ fn push_anthropic(out: &mut Vec<Value>, role: &str, content: Value) {
     out.push(json!({"role": role, "content": content}));
 }
 
+fn chat_messages_json(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|msg| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("role".to_string(), json!(msg.role));
+            if !msg.images.is_empty() {
+                let mut parts = Vec::new();
+                if let Some(text) = &msg.content
+                    && !text.is_empty()
+                {
+                    parts.push(json!({"type": "text", "text": text}));
+                }
+                for img in &msg.images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", img.media_type, img.base64_data)
+                        }
+                    }));
+                }
+                obj.insert("content".to_string(), Value::Array(parts));
+            } else if let Some(text) = &msg.content {
+                obj.insert("content".to_string(), json!(text));
+            }
+            if let Some(calls) = &msg.tool_calls {
+                obj.insert("tool_calls".to_string(), json!(calls));
+            }
+            if let Some(id) = &msg.tool_call_id {
+                obj.insert("tool_call_id".to_string(), json!(id));
+            }
+            if msg.role == "assistant"
+                && let Some(reasoning) = &msg.reasoning
+                && !reasoning.is_empty()
+            {
+                obj.insert("reasoning_content".to_string(), json!(reasoning));
+            }
+            Value::Object(obj)
+        })
+        .collect()
+}
+
+fn apply_anthropic_message_cache_control(messages: &mut [Value]) {
+    let target = messages
+        .iter_mut()
+        .rev()
+        .find(|msg| msg.get("role").and_then(|v| v.as_str()) == Some("user"));
+    let Some(msg) = target else {
+        return;
+    };
+    let Some(blocks) = msg.get_mut("content").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    let Some(last_block) = blocks.iter_mut().rev().find(|block| {
+        if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+            block
+                .get("text")
+                .and_then(|v| v.as_str())
+                .is_some_and(|text| !text.is_empty())
+        } else {
+            true
+        }
+    }) else {
+        return;
+    };
+    if let Some(obj) = last_block.as_object_mut() {
+        obj.insert("cache_control".to_string(), json!({"type": "ephemeral"}));
+    }
+}
+
 fn anthropic_messages(messages: &[Message]) -> (Option<String>, Vec<Value>) {
     let mut system = Vec::new();
     let mut out = Vec::new();
@@ -1291,9 +1677,40 @@ fn anthropic_messages(messages: &[Message]) -> (Option<String>, Vec<Value>) {
                     system.push(text.to_string());
                 }
             }
-            "user" => push_anthropic(&mut out, "user", Value::String(text.to_string())),
+            "user" => {
+                if message.images.is_empty() {
+                    push_anthropic(&mut out, "user", Value::String(text.to_string()));
+                } else {
+                    let mut blocks = Vec::new();
+                    for img in &message.images {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img.media_type,
+                                "data": img.base64_data,
+                            }
+                        }));
+                    }
+                    if !text.is_empty() {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                    push_anthropic(&mut out, "user", Value::Array(blocks));
+                }
+            }
             "assistant" => {
                 let mut blocks = Vec::new();
+                if let Some(thinking) = &message.reasoning
+                    && !thinking.is_empty()
+                    && let Some(sig) = &message.reasoning_signature
+                    && !sig.is_empty()
+                {
+                    blocks.push(json!({
+                        "type": "thinking",
+                        "thinking": thinking,
+                        "signature": sig,
+                    }));
+                }
                 if !text.is_empty() {
                     blocks.push(json!({"type": "text", "text": text}));
                 }
@@ -1368,10 +1785,26 @@ fn responses_input(messages: &[Message]) -> Vec<Value> {
     for message in messages {
         let text = message.content.as_deref().unwrap_or("");
         match message.role.as_str() {
-            "system" | "user" => input.push(json!({
-                "role": message.role,
+            "system" => input.push(json!({
+                "role": "system",
                 "content": [{"type": "input_text", "text": text}],
             })),
+            "user" => {
+                let mut parts = Vec::new();
+                if !text.is_empty() || message.images.is_empty() {
+                    parts.push(json!({"type": "input_text", "text": text}));
+                }
+                for img in &message.images {
+                    parts.push(json!({
+                        "type": "input_image",
+                        "image_url": format!("data:{};base64,{}", img.media_type, img.base64_data),
+                    }));
+                }
+                input.push(json!({
+                    "role": "user",
+                    "content": parts,
+                }));
+            }
             "assistant" => {
                 if !text.is_empty() {
                     input.push(json!({
@@ -1428,9 +1861,25 @@ fn response_event_key(event: &Value) -> String {
         .to_string()
 }
 
+fn extract_reasoning_summary(item: &Value, reasoning: &mut String) {
+    for part in item
+        .get("summary")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(text) = part.get("text").and_then(|v| v.as_str())
+            && !text.is_empty()
+        {
+            reasoning.push_str(text);
+        }
+    }
+}
+
 fn consume_responses_output(
     output: Option<&Value>,
     content: &mut String,
+    reasoning: &mut String,
     calls: &mut std::collections::BTreeMap<String, ToolCall>,
     keys: &mut Vec<String>,
     on_delta: &DeltaHandler,
@@ -1440,6 +1889,9 @@ fn consume_responses_output(
     };
     for item in items {
         match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "reasoning" => {
+                extract_reasoning_summary(item, reasoning);
+            }
             "message" => {
                 for part in item
                     .get("content")
@@ -1576,6 +2028,7 @@ mod tests {
                     },
                 }]),
                 tool_call_id: None,
+                ..Default::default()
             },
             Message::tool_result("t1", "contents"),
         ];
@@ -1604,6 +2057,7 @@ mod tests {
                     },
                 }]),
                 tool_call_id: None,
+                ..Default::default()
             },
             Message::tool_result("call_1", "out"),
         ];
@@ -1633,5 +2087,247 @@ mod tests {
         let responses = responses_tools(&tools);
         assert_eq!(responses[0]["type"], "function");
         assert_eq!(responses[0]["name"], "read_file");
+    }
+
+    #[test]
+    fn anthropic_prompt_cache_breakpoints_on_system_tools_and_user() {
+        let client = LlmClient::new(
+            "https://api.anthropic.com/v1".into(),
+            "test-key".into(),
+            "claude-sonnet-4-5".into(),
+        )
+        .unwrap()
+        .with_api(ApiFlavor::Messages);
+        let messages = vec![
+            Message::system("system prompt"),
+            Message::user("first"),
+            Message::assistant("reply"),
+            Message::user("second"),
+        ];
+        let tools = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "tool_a",
+                    "description": "a",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "tool_b",
+                    "description": "b",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }
+        ]);
+
+        let body = client.build_anthropic_body(&messages, Some(&tools), true);
+        assert_eq!(body["system"][0]["type"], "text");
+        assert_eq!(body["system"][0]["text"], "system prompt");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["tools"][1]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+
+        let uncached = client.with_prompt_cache(false);
+        let body_no_cache = uncached.build_anthropic_body(&messages, Some(&tools), false);
+        assert_eq!(body_no_cache["system"], "system prompt");
+        assert!(body_no_cache["tools"][1].get("cache_control").is_none());
+        assert!(
+            body_no_cache["messages"][2]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn anthropic_thinking_block_roundtrip_and_request_config() {
+        let messages = vec![
+            Message::user("solve"),
+            Message {
+                role: "assistant".into(),
+                content: Some("answer".into()),
+                reasoning: Some("step by step".into()),
+                reasoning_signature: Some("sig_abc".into()),
+                tool_calls: Some(vec![ToolCall {
+                    id: "t1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a"}"#.into(),
+                    },
+                }]),
+                ..Default::default()
+            },
+            Message::tool_result("t1", "ok"),
+            Message {
+                role: "assistant".into(),
+                content: Some("done".into()),
+                reasoning: Some("unsigned thought".into()),
+                reasoning_signature: None,
+                ..Default::default()
+            },
+        ];
+
+        let (_, converted) = anthropic_messages(&messages);
+        let blocks = converted[1]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["thinking"], "step by step");
+        assert_eq!(blocks[0]["signature"], "sig_abc");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[2]["type"], "tool_use");
+
+        let unsigned_blocks = converted[3]["content"].as_array().unwrap();
+        assert_eq!(unsigned_blocks.len(), 1);
+        assert_eq!(unsigned_blocks[0]["type"], "text");
+
+        let client = LlmClient::with_options(
+            "https://api.anthropic.com/v1".into(),
+            "test-key".into(),
+            "claude-sonnet-4-5".into(),
+            120,
+            1,
+            Some(0.7),
+        )
+        .unwrap()
+        .with_api(ApiFlavor::Messages)
+        .with_reasoning_effort(Some("high".into()));
+        let body = client.build_anthropic_body(&messages, None, true);
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["budget_tokens"], 16384);
+        assert!(body["max_tokens"].as_u64().unwrap() > 16384);
+        assert!(body.get("temperature").is_none());
+
+        let explicit = client.with_thinking_budget(Some(4096));
+        let explicit_body = explicit.build_anthropic_body(&messages, None, false);
+        assert_eq!(explicit_body["thinking"]["budget_tokens"], 4096);
+    }
+
+    #[test]
+    fn multimodal_image_serialization_all_flavors() {
+        let image = crate::types::ImageAttachment {
+            media_type: "image/png".into(),
+            base64_data: "iVBORw0KGgo=".into(),
+            path: Some("screen.png".into()),
+        };
+        let messages = vec![Message::user_with_images("describe", vec![image])];
+
+        let chat = chat_messages_json(&messages);
+        assert_eq!(chat[0]["content"][0]["type"], "text");
+        assert_eq!(chat[0]["content"][0]["text"], "describe");
+        assert_eq!(chat[0]["content"][1]["type"], "image_url");
+        assert_eq!(
+            chat[0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+        assert!(chat[0].get("images").is_none());
+        assert!(chat[0].get("reasoning_signature").is_none());
+
+        let responses = responses_input(&messages);
+        assert_eq!(responses[0]["content"][0]["type"], "input_text");
+        assert_eq!(responses[0]["content"][1]["type"], "input_image");
+        assert_eq!(
+            responses[0]["content"][1]["image_url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
+
+        let (_, anthropic) = anthropic_messages(&messages);
+        assert_eq!(anthropic[0]["content"][0]["type"], "image");
+        assert_eq!(anthropic[0]["content"][0]["source"]["type"], "base64");
+        assert_eq!(
+            anthropic[0]["content"][0]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(anthropic[0]["content"][0]["source"]["data"], "iVBORw0KGgo=");
+        assert_eq!(anthropic[0]["content"][1]["type"], "text");
+        assert_eq!(anthropic[0]["content"][1]["text"], "describe");
+    }
+
+    #[test]
+    fn cached_token_usage_recording() {
+        let anthropic = LlmClient::new(
+            "https://api.anthropic.com/v1".into(),
+            "key".into(),
+            "claude-sonnet-4-5".into(),
+        )
+        .unwrap()
+        .with_api(ApiFlavor::Messages);
+        anthropic.record_usage(100, 50, 450, 200, 100);
+        let u = anthropic.usage_snapshot();
+        assert_eq!(u.prompt_tokens, 100);
+        assert_eq!(u.completion_tokens, 50);
+        assert_eq!(u.cache_read_tokens, 200);
+        assert_eq!(u.cache_creation_tokens, 100);
+        assert_eq!(u.last_prompt_tokens, 400);
+        assert_eq!(u.total_tokens, 450);
+        assert_eq!(u.requests, 1);
+
+        let openai = LlmClient::new(
+            "https://api.openai.com/v1".into(),
+            "key".into(),
+            "gpt-5".into(),
+        )
+        .unwrap()
+        .with_api(ApiFlavor::Chat);
+        openai.record_usage(300, 40, 340, 200, 0);
+        let ou = openai.usage_snapshot();
+        assert_eq!(ou.prompt_tokens, 300);
+        assert_eq!(ou.cache_read_tokens, 200);
+        assert_eq!(ou.cache_creation_tokens, 0);
+        assert_eq!(ou.last_prompt_tokens, 300);
+
+        let mut combined = Usage::default();
+        combined.add(&u);
+        combined.add(&ou);
+        assert_eq!(combined.cache_read_tokens, 400);
+        assert_eq!(combined.cache_creation_tokens, 100);
+        assert_eq!(combined.last_prompt_tokens, 300);
+        assert_eq!(combined.requests, 2);
+    }
+
+    #[test]
+    fn chat_and_responses_reasoning_effort_body() {
+        let messages = vec![Message::user("hi")];
+        let chat = LlmClient::new(
+            "https://api.openai.com/v1".into(),
+            "key".into(),
+            "o3-mini".into(),
+        )
+        .unwrap()
+        .with_reasoning_effort(Some("medium".into()));
+        let chat_body = chat.build_chat_body(&messages, None, true);
+        assert_eq!(chat_body["reasoning_effort"], "medium");
+
+        let chat_off = chat.with_reasoning_effort(Some("off".into()));
+        assert!(
+            chat_off
+                .build_chat_body(&messages, None, true)
+                .get("reasoning_effort")
+                .is_none()
+        );
+
+        let responses = LlmClient::new(
+            "https://api.openai.com/v1".into(),
+            "key".into(),
+            "gpt-5".into(),
+        )
+        .unwrap()
+        .with_api(ApiFlavor::Responses)
+        .with_reasoning_effort(Some("high".into()));
+        let resp_body = responses.build_responses_body(&messages, None, true);
+        assert_eq!(resp_body["reasoning"]["effort"], "high");
+
+        let resp_none = responses.with_reasoning_effort(Some("none".into()));
+        assert!(
+            resp_none
+                .build_responses_body(&messages, None, true)
+                .get("reasoning")
+                .is_none()
+        );
     }
 }

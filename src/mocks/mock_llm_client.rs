@@ -47,6 +47,7 @@ impl MockLlmClient {
                 },
             }]),
             tool_call_id: None,
+            ..Default::default()
         };
         self.responses.lock().unwrap().push(response);
     }

@@ -43,6 +43,9 @@ pub struct Cli {
     pub resume: Option<String>,
     pub fork: bool,
     pub model: Option<String>,
+    pub profile: Option<String>,
+    pub reasoning: Option<String>,
+    pub no_cache: bool,
     pub api: Option<String>,
     pub yolo: bool,
     pub plan: bool,
@@ -79,6 +82,9 @@ impl Default for Cli {
             resume: None,
             fork: false,
             model: None,
+            profile: None,
+            reasoning: None,
+            no_cache: false,
             api: None,
             yolo: false,
             plan: false,
@@ -176,6 +182,9 @@ impl Cli {
                 }
                 "--fork" => cli.fork = true,
                 "-m" | "--model" => cli.model = Some(take_value(&flag)?),
+                "--profile" => cli.profile = Some(take_value(&flag)?),
+                "--reasoning" | "--reasoning-effort" => cli.reasoning = Some(take_value(&flag)?),
+                "--no-cache" => cli.no_cache = true,
                 "--api" | "--provider-api" => cli.api = Some(take_value(&flag)?),
                 "--yolo" | "--dangerously-skip-permissions" => cli.yolo = true,
                 "--plan" | "--read-only" => {
@@ -358,6 +367,9 @@ OPTIONS:
     -r, -s, --resume <ID>           resume a session by id / prefix / latest
         --fork                      fork the resumed session under a new id
     -m, --model <MODEL>             override the model
+        --profile <NAME>            select a named profile from config
+        --reasoning <LEVEL>         set reasoning effort (off|low|medium|high)
+        --no-cache                  disable prompt caching
         --api <FLAVOR>              chat | responses | messages
         --agent <build|plan>        choose build or read-only plan mode
         --max-steps <N>             max agent steps per prompt
@@ -514,6 +526,22 @@ mod tests {
         assert_eq!(cli.http_cache_ttl, Some(300));
         assert!(cli.allow_private_net);
         assert!(Cli::parse_from(vec!["--http-cache-ttl".into(), "nope".into()]).is_err());
+    }
+
+    #[test]
+    fn profile_reasoning_and_no_cache_flags() {
+        let cli = parse(&["--profile", "fast", "--reasoning", "high", "--no-cache"]);
+        assert_eq!(cli.profile.as_deref(), Some("fast"));
+        assert_eq!(cli.reasoning.as_deref(), Some("high"));
+        assert!(cli.no_cache);
+
+        let cli = parse(&["--profile=deep", "--reasoning-effort=low"]);
+        assert_eq!(cli.profile.as_deref(), Some("deep"));
+        assert_eq!(cli.reasoning.as_deref(), Some("low"));
+        assert!(!cli.no_cache);
+
+        assert!(Cli::parse_from(vec!["--profile".into()]).is_err());
+        assert!(Cli::parse_from(vec!["--reasoning".into()]).is_err());
     }
 
     #[test]

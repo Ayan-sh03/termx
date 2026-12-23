@@ -1,14 +1,18 @@
 use std::io::Read;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 
 use regex::Regex;
-
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 pub const MAX_OUTPUT_CHARS: usize = 30_000;
+const MAX_STREAM_BYTES: usize = 512 * 1024;
+
+pub type BashChunkHandler = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 
 const DEFAULT_DENIED: &[&str] = &["sudo", "su", "mkfs", "dd", "shutdown", "reboot", "halt"];
 
@@ -59,6 +63,17 @@ pub async fn bash(
     timeout_secs: Option<u64>,
     denied_extra: &[String],
 ) -> Result<String, String> {
+    bash_streaming(command, timeout_secs, denied_extra, None).await
+}
+
+/// Run a shell command with a hard timeout, optionally streaming UTF-8 output
+/// chunks live via `on_chunk`.
+pub async fn bash_streaming(
+    command: &str,
+    timeout_secs: Option<u64>,
+    denied_extra: &[String],
+    on_chunk: Option<BashChunkHandler>,
+) -> Result<String, String> {
     let command = command.trim();
     if command.is_empty() {
         return Err("empty command".to_string());
@@ -69,6 +84,10 @@ pub async fn bash(
     let seconds = timeout_secs
         .unwrap_or(DEFAULT_TIMEOUT_SECS)
         .clamp(1, MAX_TIMEOUT_SECS);
+
+    if let Some(cb) = on_chunk {
+        return bash_piped_streaming(command, seconds, cb).await;
+    }
 
     let preferred = crate::session::home_dir().join("logs");
     let logs = if std::fs::create_dir_all(&preferred).is_ok() {
@@ -142,6 +161,157 @@ pub async fn bash(
     }
 }
 
+#[derive(Default)]
+struct StreamBuf {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl StreamBuf {
+    fn push(&mut self, chunk: &[u8]) {
+        if self.bytes.len() >= MAX_STREAM_BYTES {
+            self.truncated = true;
+            return;
+        }
+        let remaining = MAX_STREAM_BYTES - self.bytes.len();
+        if chunk.len() <= remaining {
+            self.bytes.extend_from_slice(chunk);
+        } else {
+            self.bytes.extend_from_slice(&chunk[..remaining]);
+            self.truncated = true;
+        }
+    }
+
+    fn as_string(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.bytes).to_string();
+        if self.truncated {
+            text.push_str("\n… (stream truncated at 512 KiB)");
+        }
+        text
+    }
+}
+
+async fn drain_stream<R>(mut reader: R, buf: Arc<Mutex<StreamBuf>>, on_chunk: BashChunkHandler)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let mut tmp = [0u8; 4096];
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        match reader.read(&mut tmp).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let slice = &tmp[..n];
+                if let Ok(mut guard) = buf.lock() {
+                    guard.push(slice);
+                }
+                pending.extend_from_slice(slice);
+                match std::str::from_utf8(&pending) {
+                    Ok(valid) => {
+                        if !valid.is_empty() {
+                            on_chunk(valid);
+                        }
+                        pending.clear();
+                    }
+                    Err(err) => {
+                        let valid_len = err.valid_up_to();
+                        if valid_len > 0 {
+                            if let Ok(valid) = std::str::from_utf8(&pending[..valid_len]) {
+                                on_chunk(valid);
+                            }
+                            pending.drain(..valid_len);
+                        }
+                        if let Some(bad_len) = err.error_len() {
+                            let replacement = String::from_utf8_lossy(&pending[..bad_len]);
+                            on_chunk(&replacement);
+                            pending.drain(..bad_len);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let tail = String::from_utf8_lossy(&pending);
+        on_chunk(&tail);
+    }
+}
+
+async fn bash_piped_streaming(
+    command: &str,
+    seconds: u64,
+    on_chunk: BashChunkHandler,
+) -> Result<String, String> {
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("failed to spawn command: {}", e))?;
+
+    let out_buf = Arc::new(Mutex::new(StreamBuf::default()));
+    let err_buf = Arc::new(Mutex::new(StreamBuf::default()));
+
+    let out_task = child
+        .stdout
+        .take()
+        .map(|stdout| tokio::spawn(drain_stream(stdout, out_buf.clone(), on_chunk.clone())));
+    let err_task = child
+        .stderr
+        .take()
+        .map(|stderr| tokio::spawn(drain_stream(stderr, err_buf.clone(), on_chunk)));
+
+    let collect_output = || {
+        let stdout = out_buf.lock().map(|g| g.as_string()).unwrap_or_default();
+        let stderr = err_buf.lock().map(|g| g.as_string()).unwrap_or_default();
+        combine(&stdout, &stderr)
+    };
+
+    let wait_all = async {
+        let status = child.wait().await;
+        if let Some(task) = out_task {
+            let _ = task.await;
+        }
+        if let Some(task) = err_task {
+            let _ = task.await;
+        }
+        status
+    };
+
+    match timeout(Duration::from_secs(seconds), wait_all).await {
+        Ok(Ok(status)) => {
+            let combined = collect_output();
+            if status.success() {
+                Ok(truncate_output(&combined))
+            } else {
+                let code = status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string());
+                Err(truncate_output(&format!(
+                    "command failed with exit code {}\n{}",
+                    code, combined
+                )))
+            }
+        }
+        Ok(Err(err)) => Err(format!("failed to wait for command: {}", err)),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let combined = collect_output();
+            Err(truncate_output(&format!(
+                "command timed out after {}s and was killed: {}\n{}",
+                seconds,
+                crate::ui::truncate(command, 160),
+                combined
+            )))
+        }
+    }
+}
+
 pub(crate) fn check_denied(command: &str, denied_extra: &[String]) -> Result<(), String> {
     let first = command.split_whitespace().next().unwrap_or("");
     let name = first.rsplit('/').next().unwrap_or(first);
@@ -205,16 +375,7 @@ fn combine(stdout: &str, stderr: &str) -> String {
 }
 
 fn truncate_output(text: &str) -> String {
-    if text.chars().count() <= MAX_OUTPUT_CHARS {
-        return text.trim_end().to_string();
-    }
-    let head: String = text.chars().take(MAX_OUTPUT_CHARS).collect();
-    format!(
-        "{}\n… (output truncated at {} chars; {} more)",
-        head,
-        MAX_OUTPUT_CHARS,
-        text.chars().count() - MAX_OUTPUT_CHARS
-    )
+    crate::utils::clip_head_tail(text.trim_end(), MAX_OUTPUT_CHARS)
 }
 
 #[cfg(test)]
@@ -266,5 +427,24 @@ mod tests {
         let err = bash("sleep 5", Some(1), &[]).await.unwrap_err();
         assert!(err.contains("timed out"));
         assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn streaming_invokes_callback_and_preserves_tail() {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen_cb = seen.clone();
+        let cb: BashChunkHandler = Arc::new(move |chunk| {
+            if let Ok(mut guard) = seen_cb.lock() {
+                guard.push_str(chunk);
+            }
+        });
+        let cmd = "echo HEAD_MARKER; i=0; while [ $i -lt 3000 ]; do echo \"line $i padding 0123456789\"; i=$((i+1)); done; echo TAIL_ERROR_MARKER";
+        let out = bash_streaming(cmd, Some(15), &[], Some(cb)).await.unwrap();
+        let streamed = seen.lock().unwrap().clone();
+        assert!(streamed.contains("HEAD_MARKER"));
+        assert!(streamed.contains("TAIL_ERROR_MARKER"));
+        assert!(out.contains("HEAD_MARKER"));
+        assert!(out.contains("TAIL_ERROR_MARKER"));
+        assert!(out.contains("truncated"));
     }
 }

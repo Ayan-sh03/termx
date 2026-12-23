@@ -1,23 +1,60 @@
+use std::collections::HashMap;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use base64::Engine;
 use serde_json::json;
 
-use crate::agent::{Agent, AgentEvent, AgentOptions, EventSink, noop_sink};
+use crate::agent::{Agent, AgentEvent, AgentOptions, EventSink, LlmClientTrait, noop_sink};
 use crate::cancel::Cancellation;
 use crate::cli::{Action, Cli, OutputFormat};
 use crate::config::{self, Config, LoadedConfig};
-use crate::input;
+use crate::line_editor::{LineEditor, ReadOutcome};
 use crate::mcp::{CodeModeOptions, McpManager};
 use crate::permissions::{PermissionMode, Permissions};
 use crate::session::{Session, SessionStore};
 use crate::snapshot::SnapshotStore;
 use crate::tool_registry::ToolRegistry;
-use crate::types::Message;
+use crate::types::{ImageAttachment, Message};
 use crate::ui;
+
+const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+const KNOWN_ROLES: &[&str] = &["explore", "plan", "oracle", "compact", "fast"];
+const BUILTIN_COMMANDS: &[&str] = &[
+    "/help",
+    "/status",
+    "/clear",
+    "/cls",
+    "/new",
+    "/model",
+    "/sessions",
+    "/resume",
+    "/compact",
+    "/init",
+    "/export",
+    "/undo",
+    "/redo",
+    "/diff",
+    "/plan",
+    "/yolo",
+    "/permissions",
+    "/tools",
+    "/agents",
+    "/fork",
+    "/mcp",
+    "/todos",
+    "/cost",
+    "/title",
+    "/save",
+    "/skills",
+    "/commands",
+    "/config",
+    "/memory",
+    "/exit",
+];
 
 pub struct App {
     cli: Cli,
@@ -33,6 +70,8 @@ pub struct App {
     base_mode: PermissionMode,
     system_prompt: String,
     mcp: Option<Arc<Mutex<McpManager>>>,
+    active_profile: Option<String>,
+    context_window: Option<u64>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -51,9 +90,23 @@ impl App {
         }
         let project_root = loaded.project_root.clone();
 
+        let active_profile = cli
+            .profile
+            .clone()
+            .or_else(|| config.role_profile_name("main").map(String::from));
+        let profile = active_profile
+            .as_deref()
+            .and_then(|name| config.resolve_profile(name));
+        if let Some(name) = &cli.profile
+            && profile.is_none()
+        {
+            eprintln!("warning: profile '{}' not found in config", name);
+        }
+
         let api_hint = cli
             .api
             .clone()
+            .or_else(|| profile.and_then(|p| p.api.clone()))
             .or_else(|| config.api.clone())
             .or_else(|| std::env::var("TERMX_API").ok());
         let requested_api = match api_hint.as_deref() {
@@ -71,6 +124,7 @@ impl App {
             None => env_key("OPENAI_BASE_URL").or_else(|| env_key("ANTHROPIC_BASE_URL")),
         };
         let base_url = env_base
+            .or_else(|| profile.and_then(|p| p.base_url.clone()))
             .or_else(|| config.base_url.clone())
             .unwrap_or_else(|| {
                 let anthropic_only = std::env::var("ANTHROPIC_API_KEY").is_ok()
@@ -94,24 +148,58 @@ impl App {
                 crate::llm_client::ApiFlavor::Chat
             }
         });
-        let api_key = match api {
-            crate::llm_client::ApiFlavor::Messages => {
-                env_key("ANTHROPIC_API_KEY").or_else(|| env_key("OPENAI_API_KEY"))
-            }
-            crate::llm_client::ApiFlavor::Chat | crate::llm_client::ApiFlavor::Responses => {
-                env_key("OPENAI_API_KEY")
-            }
-        }
-        .or_else(|| env_key("TERMX_API_KEY"))
-        .or_else(|| config.api_key.clone())
-        .unwrap_or_default();
+        let profile_api_key = profile
+            .and_then(|p| p.api_key_env.as_deref())
+            .and_then(env_key)
+            .or_else(|| profile.and_then(|p| p.api_key.clone()));
+        let api_key = profile_api_key
+            .or_else(|| match api {
+                crate::llm_client::ApiFlavor::Messages => {
+                    env_key("ANTHROPIC_API_KEY").or_else(|| env_key("OPENAI_API_KEY"))
+                }
+                crate::llm_client::ApiFlavor::Chat | crate::llm_client::ApiFlavor::Responses => {
+                    env_key("OPENAI_API_KEY")
+                }
+            })
+            .or_else(|| env_key("TERMX_API_KEY"))
+            .or_else(|| config.api_key.clone())
+            .unwrap_or_default();
         let requested_model = cli
             .model
             .clone()
             .or_else(|| std::env::var("OPENAI_MODEL").ok())
             .or_else(|| std::env::var("ANTHROPIC_MODEL").ok())
             .or_else(|| std::env::var("TERMX_MODEL").ok())
+            .or_else(|| {
+                profile
+                    .map(|p| p.model.clone())
+                    .filter(|m| !m.trim().is_empty())
+            })
             .or_else(|| config.model.clone());
+        let max_output_tokens = profile
+            .and_then(|p| p.max_output_tokens)
+            .or(config.max_output_tokens)
+            .unwrap_or(8192);
+        let temperature = profile.and_then(|p| p.temperature).or(config.temperature);
+        let reasoning_effort = cli
+            .reasoning
+            .clone()
+            .or_else(|| profile.and_then(|p| p.reasoning_effort.clone()))
+            .or_else(|| config.reasoning_effort.clone());
+        let thinking_budget_tokens = if cli.reasoning.is_some() {
+            None
+        } else {
+            profile
+                .and_then(|p| p.thinking_budget_tokens)
+                .or(config.thinking_budget_tokens)
+        };
+        let profile_or_config_cache = profile
+            .and_then(|p| p.prompt_cache)
+            .unwrap_or_else(|| config.prompt_cache());
+        let prompt_cache = !cli.no_cache && profile_or_config_cache;
+        let context_window = profile
+            .and_then(|p| p.context_window)
+            .or(config.context_window);
 
         let store = SessionStore::new();
         let mut session = match (&cli.resume, cli.continue_session) {
@@ -229,6 +317,27 @@ impl App {
         };
         permissions.set_mode(mode);
 
+        let mut role_llms: HashMap<String, Arc<dyn LlmClientTrait + Send + Sync>> = HashMap::new();
+        for name in config.profiles.keys() {
+            match config.build_client_for_profile(name) {
+                Ok(client) => {
+                    role_llms.insert(name.clone(), Arc::new(client));
+                }
+                Err(err) => {
+                    if cli.verbose {
+                        eprintln!("termx: skipping profile '{}': {}", name, err);
+                    }
+                }
+            }
+        }
+        for role in KNOWN_ROLES {
+            if let Some(profile_name) = config.role_profile_name(role)
+                && let Some(client) = role_llms.get(profile_name).cloned()
+            {
+                role_llms.insert((*role).to_string(), client);
+            }
+        }
+
         let options = AgentOptions {
             max_steps: cli.max_steps.unwrap_or_else(|| config.max_steps()),
             permissions,
@@ -237,12 +346,19 @@ impl App {
             plan_mode,
             auto_compact: config.auto_compact(),
             compact_threshold_chars: config.compact_threshold_chars(),
+            compact_threshold_tokens: config
+                .compact_threshold_tokens()
+                .or_else(|| context_window.map(|w| (w.saturating_mul(80)) / 100)),
             compact_keep_messages: config.compact_keep_messages(),
             depth: 0,
             stream: cli.stream && cli.output_format == OutputFormat::Text,
             save_sessions: !cli.ephemeral,
             disabled_tools: config.disabled_tools().to_vec(),
             denied_commands: config.tools.denied_commands.clone(),
+            include_legacy_tools: config.include_legacy_tools(),
+            hooks: config.hooks.clone(),
+            role_llms,
+            stream_bash: interactive && cli.stream,
         };
 
         let llm = crate::llm_client::LlmClient::with_options(
@@ -251,10 +367,13 @@ impl App {
             model.clone(),
             config.request_timeout_secs.unwrap_or(120),
             config.max_retries.unwrap_or(3),
-            config.temperature,
+            temperature,
         )?
         .with_api(api)
-        .with_max_output_tokens(config.max_output_tokens.unwrap_or(8192));
+        .with_max_output_tokens(max_output_tokens)
+        .with_reasoning_effort(reasoning_effort.clone())
+        .with_thinking_budget(thinking_budget_tokens)
+        .with_prompt_cache(prompt_cache);
 
         if interactive && !mcp_manager.errors.is_empty() {
             ui::warn(format!(
@@ -321,6 +440,8 @@ impl App {
             base_mode,
             system_prompt,
             mcp,
+            active_profile,
+            context_window,
         })
     }
 
@@ -388,25 +509,38 @@ impl App {
             );
         }
 
-        let input = input::init_global();
+        let mut editor = Some(LineEditor::new(
+            Some(history_path()),
+            self.completion_commands(),
+        ));
         loop {
-            print!("{} ", ui::cyan("You ›"));
-            io::stdout().flush().ok();
+            let prompt = format!("{} ", ui::cyan("You ›"));
+            let mut ed = editor.take().expect("line editor missing");
+            ed.set_commands(self.completion_commands());
+            let (ed, read_result) = tokio::task::spawn_blocking(move || {
+                let res = ed.read_line(&prompt);
+                (ed, res)
+            })
+            .await
+            .context("line editor task failed")?;
+            editor = Some(ed);
 
-            let line = tokio::select! {
-                line = input.recv() => match line {
-                    Some(line) => line,
-                    None => break,
-                },
-                _ = tokio::signal::ctrl_c() => {
-                    println!("\n{}", ui::dim("Use /exit to quit."));
+            let line = match read_result? {
+                ReadOutcome::Line(line) => line,
+                ReadOutcome::Interrupted => {
+                    println!("{}", ui::dim("Use /exit to quit."));
                     continue;
                 }
+                ReadOutcome::Eof => break,
             };
 
             let input = line.trim();
             if input.is_empty() {
                 continue;
+            }
+
+            if let Some(ed) = editor.as_mut() {
+                ed.add_history(input);
             }
 
             if input.starts_with('/') {
@@ -425,19 +559,21 @@ impl App {
                 continue;
             }
 
-            let prompt = self.expand_file_refs(input);
-            self.run_prompt(prompt).await;
+            let (prompt, images) = self.expand_file_refs(input);
+            self.run_prompt(prompt, images).await;
         }
         Ok(0)
     }
 
-    async fn run_prompt(&mut self, prompt: String) {
+    async fn run_prompt(&mut self, prompt: String, images: Vec<ImageAttachment>) {
         self.cancel.reset();
         self.agent.clear_auto_approve();
         print!("{} ", ui::cyan("Agent ›"));
         io::stdout().flush().ok();
         let cancel = self.cancel.clone();
-        let future = self.agent.run_agent_loop(prompt, &mut self.session);
+        let future = self
+            .agent
+            .run_agent_loop_with_images(prompt, images, &mut self.session);
         let outcome = tokio::select! {
             result = future => result,
             _ = tokio::signal::ctrl_c() => {
@@ -480,12 +616,18 @@ impl App {
         }
     }
 
-    fn expand_file_refs(&self, input: &str) -> String {
+    fn expand_file_refs(&self, input: &str) -> (String, Vec<ImageAttachment>) {
         let mut result = String::new();
         let mut appended = Vec::new();
+        let mut images = Vec::new();
         for token in input.split_whitespace() {
             if let Some(path) = token.strip_prefix('@') {
                 if path.is_empty() {
+                    continue;
+                }
+                if let Some(attachment) = try_read_image(path) {
+                    images.push(attachment);
+                    result.push_str(&format!("[attached image: {}] ", path));
                     continue;
                 }
                 match std::fs::read_to_string(path) {
@@ -507,8 +649,11 @@ impl App {
             result.push_str(token);
             result.push(' ');
         }
+        if appended.is_empty() && images.is_empty() {
+            return (input.to_string(), Vec::new());
+        }
         if appended.is_empty() {
-            return input.to_string();
+            return (result.trim_end().to_string(), images);
         }
         result.push_str("\n\nAttached files:\n");
         for (path, content) in appended {
@@ -518,7 +663,17 @@ impl App {
                 content.trim_end()
             ));
         }
-        result
+        (result, images)
+    }
+
+    fn completion_commands(&self) -> Vec<String> {
+        let mut commands: Vec<String> = BUILTIN_COMMANDS.iter().map(|s| (*s).to_string()).collect();
+        for name in self.custom_commands() {
+            commands.push(format!("/{}", name));
+        }
+        commands.sort();
+        commands.dedup();
+        commands
     }
 
     fn save_session(&mut self) {
@@ -556,6 +711,11 @@ impl App {
         match command {
             "help" | "?" => {
                 println!("{}", crate::cli::help_text());
+                println!("{}", ui::bold("REPL features"));
+                println!("  Tab               complete /command and @file paths");
+                println!("  @image.png        attach images (.png/.jpg/.jpeg/.webp/.gif, <=10MB)");
+                println!("  \\ or Alt+Enter    multiline input");
+                println!("  /model <profile>  switch active profile and provider settings");
                 println!("{}", ui::bold("Tools"));
                 for name in self.agent.tools().tool_names() {
                     println!("  {}", name);
@@ -572,6 +732,58 @@ impl App {
             "model" => {
                 if args.is_empty() {
                     println!("model: {}", ui::bold(self.agent.llm().model()));
+                    if let Some(profile) = &self.active_profile {
+                        println!("profile: {}", ui::bold(profile));
+                    }
+                    if !self.config.profiles.is_empty() {
+                        println!("{}", ui::bold("profiles"));
+                        let mut names: Vec<&String> = self.config.profiles.keys().collect();
+                        names.sort();
+                        for name in names {
+                            let cfg = &self.config.profiles[name];
+                            let model = if cfg.model.trim().is_empty() {
+                                "(default)"
+                            } else {
+                                cfg.model.as_str()
+                            };
+                            let api = cfg.api.as_deref().unwrap_or("auto");
+                            println!(
+                                "  {:<16} {}  {}",
+                                name,
+                                ui::dim(model),
+                                ui::dim(format!("({})", api))
+                            );
+                        }
+                    }
+                    let role_lines = self.role_assignment_lines();
+                    if !role_lines.is_empty() {
+                        println!("{}", ui::bold("roles"));
+                        for line in role_lines {
+                            println!("  {}", line);
+                        }
+                    }
+                } else if self.config.profiles.contains_key(args) {
+                    let client = self.config.build_client_for_profile(args)?;
+                    let model_name = client.model();
+                    let shared: Arc<dyn LlmClientTrait + Send + Sync> = Arc::new(client);
+                    self.agent.set_llm(shared);
+                    self.active_profile = Some(args.to_string());
+                    self.context_window = self
+                        .config
+                        .resolve_profile(args)
+                        .and_then(|p| p.context_window)
+                        .or(self.config.context_window);
+                    self.agent.options_mut().compact_threshold_tokens = self
+                        .config
+                        .compact_threshold_tokens()
+                        .or_else(|| self.context_window.map(|w| (w.saturating_mul(80)) / 100));
+                    self.session.set_model(Some(&model_name));
+                    self.save_session();
+                    println!(
+                        "profile: {} (model: {})",
+                        ui::bold(args),
+                        ui::bold(&model_name)
+                    );
                 } else {
                     self.agent.llm().set_model(args);
                     self.session.set_model(Some(args));
@@ -820,8 +1032,37 @@ impl App {
             "todos" => println!("{}", crate::tools::format_todos(&self.session.todos)),
             "cost" | "usage" => {
                 let usage = self.agent.llm().usage();
-                println!("session: {}", ui::format_usage(&self.session.usage));
-                println!("client:  {}", ui::format_usage(&usage));
+                let session_ctx = self.context_window.filter(|&w| w > 0).map(|w| {
+                    ((self.session.usage.last_prompt_tokens.saturating_mul(100)) / w).min(100) as u8
+                });
+                let client_ctx = self
+                    .context_window
+                    .filter(|&w| w > 0)
+                    .map(|w| ((usage.last_prompt_tokens.saturating_mul(100)) / w).min(100) as u8);
+                println!(
+                    "session: {}",
+                    ui::format_usage_detailed(
+                        self.session.usage.prompt_tokens,
+                        self.session.usage.completion_tokens,
+                        self.session.usage.total_tokens,
+                        self.session.usage.requests,
+                        self.session.usage.cache_read_tokens,
+                        self.session.usage.cache_creation_tokens,
+                        session_ctx,
+                    )
+                );
+                println!(
+                    "client:  {}",
+                    ui::format_usage_detailed(
+                        usage.prompt_tokens,
+                        usage.completion_tokens,
+                        usage.total_tokens,
+                        usage.requests,
+                        usage.cache_read_tokens,
+                        usage.cache_creation_tokens,
+                        client_ctx,
+                    )
+                );
             }
             "title" | "rename" => {
                 if args.is_empty() {
@@ -860,12 +1101,50 @@ impl App {
                         println!("  {}", source.display());
                     }
                 }
+                let active_cfg = self
+                    .active_profile
+                    .as_deref()
+                    .and_then(|name| self.config.resolve_profile(name));
+                let reasoning = self
+                    .cli
+                    .reasoning
+                    .as_deref()
+                    .or_else(|| active_cfg.and_then(|p| p.reasoning_effort.as_deref()))
+                    .or(self.config.reasoning_effort.as_deref())
+                    .unwrap_or("off");
+                let prompt_cache = !self.cli.no_cache
+                    && active_cfg
+                        .and_then(|p| p.prompt_cache)
+                        .unwrap_or_else(|| self.config.prompt_cache());
                 println!("model: {}", self.agent.llm().model());
+                println!(
+                    "profile: {}",
+                    self.active_profile.as_deref().unwrap_or("(default)")
+                );
+                println!("reasoning: {}", reasoning);
+                println!("prompt_cache: {}", if prompt_cache { "on" } else { "off" });
+                if let Some(window) = self.context_window {
+                    println!("context_window: {} tokens", window);
+                }
                 println!("max_steps: {}", self.agent.options().max_steps);
                 println!(
                     "auto_compact: {} (threshold {} chars)",
                     self.agent.options().auto_compact,
                     self.agent.options().compact_threshold_chars
+                );
+                let role_lines = self.role_assignment_lines();
+                if !role_lines.is_empty() {
+                    println!("roles:");
+                    for line in role_lines {
+                        println!("  {}", line);
+                    }
+                }
+                println!(
+                    "hooks: pre_tool={} post_tool={} post_edit={} on_turn_end={}",
+                    self.config.hooks.pre_tool.len(),
+                    self.config.hooks.post_tool.len(),
+                    self.config.hooks.post_edit.len(),
+                    self.config.hooks.on_turn_end.len()
                 );
             }
             "skills" => {
@@ -969,7 +1248,7 @@ impl App {
             }
             other => {
                 if let Some(prompt) = self.custom_command(other, args) {
-                    self.run_prompt(prompt).await;
+                    self.run_prompt(prompt, Vec::new()).await;
                 } else {
                     ui::warn(format!("unknown command '/{}' (try /help)", other));
                 }
@@ -1074,6 +1353,16 @@ impl App {
         self.agent.options_mut().permissions.set_mode(mode);
     }
 
+    fn role_assignment_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for role in ["main", "explore", "plan", "oracle", "compact", "fast"] {
+            if let Some(profile_name) = self.config.role_profile_name(role) {
+                lines.push(format!("{:<10} → {}", role, profile_name));
+            }
+        }
+        lines
+    }
+
     fn print_status(&self) {
         let usage = self.agent.llm().usage();
         println!("{} {}", ui::dim("session"), self.session.id);
@@ -1151,11 +1440,14 @@ impl App {
             prompt
         };
 
+        let (prompt, images) = expand_image_refs(&prompt);
         self.cancel.reset();
         self.agent.clear_auto_approve();
         let cancel = self.cancel.clone();
         let mut interrupted = false;
-        let future = self.agent.run_agent_loop(prompt, &mut self.session);
+        let future = self
+            .agent
+            .run_agent_loop_with_images(prompt, images, &mut self.session);
         let result = tokio::select! {
             result = future => result,
             _ = tokio::signal::ctrl_c() => {
@@ -1320,6 +1612,17 @@ fn console_sink_with(tool_stderr: bool) -> EventSink {
             print!("{}", text);
             io::stdout().flush().ok();
         }
+        AgentEvent::Reasoning(text) => {
+            let preview = ui::preview_lines(text.trim(), 4);
+            if !preview.is_empty() {
+                let formatted = ui::format_reasoning_delta(&preview);
+                if tool_stderr {
+                    eprintln!("{}", formatted);
+                } else {
+                    println!("{}", formatted);
+                }
+            }
+        }
         AgentEvent::Assistant {
             content,
             streamed,
@@ -1386,6 +1689,27 @@ fn console_sink_with(tool_stderr: bool) -> EventSink {
                 println!("{}", text);
             }
         }
+        AgentEvent::ToolOutput { name: _, chunk } => {
+            let formatted = ui::format_stream_chunk(&chunk);
+            if formatted.is_empty() {
+                return;
+            }
+            if tool_stderr {
+                eprint!("{}", formatted);
+                io::stderr().flush().ok();
+            } else {
+                print!("{}", formatted);
+                io::stdout().flush().ok();
+            }
+        }
+        AgentEvent::SubagentEvent { label, detail } => {
+            let line = ui::format_subagent_event(&label, &detail);
+            if tool_stderr {
+                eprintln!("{}", line);
+            } else {
+                println!("{}", line);
+            }
+        }
         AgentEvent::Info(message) => {
             if tool_stderr {
                 eprintln!("{}", ui::dim(message));
@@ -1416,6 +1740,10 @@ pub fn stream_json_sink() -> EventSink {
     Arc::new(|event: AgentEvent| {
         let value = match event {
             AgentEvent::TextDelta(_) => return,
+            AgentEvent::Reasoning(text) => json!({
+                "type": "reasoning",
+                "text": text,
+            }),
             AgentEvent::Assistant {
                 content,
                 tool_calls,
@@ -1449,6 +1777,16 @@ pub fn stream_json_sink() -> EventSink {
                 }
                 obj
             }
+            AgentEvent::ToolOutput { name, chunk } => json!({
+                "type": "tool_output",
+                "name": name,
+                "chunk": chunk,
+            }),
+            AgentEvent::SubagentEvent { label, detail } => json!({
+                "type": "subagent",
+                "label": label,
+                "detail": detail,
+            }),
             AgentEvent::Info(message) => json!({"type": "info", "message": message}),
             AgentEvent::Usage(usage) => json!({"type": "usage", "usage": usage}),
             AgentEvent::Compacted {
@@ -1466,6 +1804,82 @@ pub fn stream_json_sink() -> EventSink {
             println!("{}", line);
         }
     })
+}
+
+fn history_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir).join("termx").join("history");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("termx")
+            .join("history");
+    }
+    PathBuf::from(".termx").join("history")
+}
+
+fn image_media_type(path: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn try_read_image(path: &str) -> Option<ImageAttachment> {
+    let media_type = image_media_type(path)?;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_IMAGE_BYTES {
+        ui::warn(format!("skipping image '{}' (> 10 MB)", path));
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let base64_data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(ImageAttachment {
+        media_type: media_type.to_string(),
+        base64_data,
+        path: Some(path.to_string()),
+    })
+}
+
+fn expand_image_refs(input: &str) -> (String, Vec<ImageAttachment>) {
+    if !input.contains('@') {
+        return (input.to_string(), Vec::new());
+    }
+    let mut images = Vec::new();
+    let mut out = String::with_capacity(input.len());
+    for part in input.split_inclusive(char::is_whitespace) {
+        let trimmed = part.trim_end_matches(char::is_whitespace);
+        let ws = &part[trimmed.len()..];
+        if let Some(path) = trimmed.strip_prefix('@')
+            && !path.is_empty()
+            && let Some(attachment) = try_read_image(path)
+        {
+            images.push(attachment);
+            out.push_str(&format!("[attached image: {}]", path));
+            out.push_str(ws);
+            continue;
+        }
+        out.push_str(part);
+    }
+    if images.is_empty() {
+        return (input.to_string(), Vec::new());
+    }
+    (out, images)
 }
 
 fn parse_env_bool(name: &str) -> Option<bool> {

@@ -1,5 +1,8 @@
 use serde_json::{Value, json};
 
+/// Legacy tool alias names hidden from default model schemas to save tokens.
+pub const LEGACY_TOOLS: &[&str] = &["search_in_files", "run_shell"];
+
 #[derive(Clone)]
 pub struct ToolRegistry {
     schemas: Value,
@@ -32,7 +35,7 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "read_file",
-                    "description": "Read a text file with line numbers, or list a directory. Files are capped at 10MB and 200 lines by default.",
+                    "description": "Read a text file with line numbers, or list a directory. Files are capped at 10MB and 2000 lines by default.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -325,7 +328,19 @@ impl ToolRegistry {
     }
 
     /// Schemas visible to the model for the current mode and disabled list.
+    /// Legacy alias schemas are omitted by default.
+    #[cfg(test)]
     pub fn allowed_schemas(&self, plan_mode: bool, disabled: &[String]) -> Value {
+        self.allowed_schemas_with_legacy(plan_mode, disabled, false)
+    }
+
+    /// Schemas visible to the model for the current mode, disabled list, and legacy flag.
+    pub fn allowed_schemas_with_legacy(
+        &self,
+        plan_mode: bool,
+        disabled: &[String],
+        include_legacy: bool,
+    ) -> Value {
         let tools = self.schemas.as_array().cloned().unwrap_or_default();
         let filtered: Vec<Value> = tools
             .into_iter()
@@ -334,6 +349,9 @@ impl ToolRegistry {
                     .pointer("/function/name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                if !include_legacy && LEGACY_TOOLS.contains(&name) {
+                    return false;
+                }
                 if disabled.iter().any(|d| d == name) {
                     return false;
                 }
