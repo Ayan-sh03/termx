@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum file size (5 MB) read when extracting an outline.
 const MAX_OUTLINE_BYTES: u64 = 5 * 1024 * 1024;
-
 /// Maximum character length of a symbol signature.
 const MAX_SIGNATURE_CHARS: usize = 120;
 
@@ -28,7 +27,7 @@ pub struct OutlineSymbol {
     pub signature: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Language {
     Rust,
     TypeScript,
@@ -40,11 +39,12 @@ enum Language {
 
 impl Language {
     fn from_path(path: &Path) -> Self {
-        let ext = path
+        match path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        match ext.as_deref() {
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
             Some("rs") => Self::Rust,
             Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs") => Self::TypeScript,
             Some("py") => Self::Python,
@@ -55,6 +55,118 @@ impl Language {
     }
 }
 
+type RuleTable = &'static [(&'static str, &'static str)];
+
+const RUST_RULES: RuleTable = &[
+    (
+        "fn",
+        r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+|async\s+|unsafe\s+|extern\s+(?:"[^"]*"\s+)?)*fn\s+([A-Za-z_][A-Za-z0-9_]*)"#,
+    ),
+    (
+        "struct",
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)",
+    ),
+    (
+        "enum",
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)",
+    ),
+    (
+        "trait",
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)",
+    ),
+    (
+        "impl",
+        r"^\s*(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+(.+?)\s*(?:\{|where\b|$)",
+    ),
+    (
+        "mod",
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)",
+    ),
+    (
+        "type",
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)",
+    ),
+    (
+        "const",
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:",
+    ),
+];
+
+const TS_RULES: RuleTable = &[
+    (
+        "class",
+        r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+    ),
+    (
+        "interface",
+        r"^\s*(?:export\s+)?(?:default\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+    ),
+    (
+        "type",
+        r"^\s*(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*=",
+    ),
+    (
+        "enum",
+        r"^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+    ),
+    (
+        "fn",
+        r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)",
+    ),
+    (
+        "fn",
+        r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)",
+    ),
+    (
+        "const",
+        r"^(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=",
+    ),
+    (
+        "method",
+        r"^\s+(?:(?:public|private|protected|static|async|override|readonly|get|set|abstract)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^{;]+)?\s*\{",
+    ),
+];
+
+const PY_RULES: RuleTable = &[
+    ("class", r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ("fn", r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ("const", r"^([A-Z][A-Z0-9_]+)\s*(?::[^=]+)?="),
+];
+
+const GO_RULES: RuleTable = &[
+    ("method", r"^\s*func\s+\([^)]+\)\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ("fn", r"^\s*func\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ("struct", r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\b"),
+    (
+        "interface",
+        r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+interface\b",
+    ),
+    ("type", r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+"),
+    ("const", r"^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)\b"),
+];
+
+const CPP_RULES: RuleTable = &[
+    (
+        "class",
+        r"^\s*(?:template\s*<[^>]*>\s*)?class\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?::|\{|$)",
+    ),
+    (
+        "struct",
+        r"^\s*(?:typedef\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::|\{|$)",
+    ),
+    (
+        "enum",
+        r"^\s*(?:typedef\s+)?enum(?:\s+class)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::|\{|$)",
+    ),
+    ("mod", r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_:]*)"),
+    ("type", r"^\s*using\s+([A-Za-z_][A-Za-z0-9_]*)\s*="),
+    ("type", r"^\s*typedef\s+.+?\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"),
+    (
+        "fn",
+        r"^\s*(?:(?:static|inline|virtual|extern|constexpr|consteval|explicit|friend|unsigned|signed|const|volatile|struct|enum|class)\s+)*(?:[A-Za-z_][A-Za-z0-9_:<>,*&]*\s+)+([A-Za-z_~][A-Za-z0-9_:]*)\s*\([^;]*\)\s*(?:const|override|final|noexcept|\s)*(?:\{|;|$)",
+    ),
+];
+
 /// Extracts a concise symbol outline from `path`.
 ///
 /// Supports Rust, TypeScript/JavaScript, Python, Go, C/C++, and falls back to
@@ -62,8 +174,7 @@ impl Language {
 /// are rejected.
 pub fn outline_file(path: &Path) -> Result<Vec<OutlineSymbol>, String> {
     let content = read_capped_text(path)?;
-    let lang = Language::from_path(path);
-    Ok(extract_symbols(&content, lang))
+    Ok(extract_symbols(&content, Language::from_path(path)))
 }
 
 /// Formats outline symbols into a concise, line-numbered text block.
@@ -90,7 +201,6 @@ fn read_capped_text(path: &Path) -> Result<String, String> {
             meta.len()
         ));
     }
-
     let mut buf = Vec::new();
     file.take(MAX_OUTLINE_BYTES + 1)
         .read_to_end(&mut buf)
@@ -107,20 +217,8 @@ fn read_capped_text(path: &Path) -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| format!("File '{}' is not valid UTF-8: {e}", path.display()))
 }
 
-fn extract_symbols(content: &str, lang: Language) -> Vec<OutlineSymbol> {
-    match lang {
-        Language::Rust => extract_rust(content),
-        Language::TypeScript => extract_typescript(content),
-        Language::Python => extract_python(content),
-        Language::Go => extract_go(content),
-        Language::Cpp => extract_cpp(content),
-        Language::Generic => extract_generic(content),
-    }
-}
-
 fn truncate_signature(trimmed: &str) -> String {
-    let count = trimmed.chars().count();
-    if count <= MAX_SIGNATURE_CHARS {
+    if trimmed.chars().count() <= MAX_SIGNATURE_CHARS {
         trimmed.to_string()
     } else {
         let mut out: String = trimmed.chars().take(MAX_SIGNATURE_CHARS - 1).collect();
@@ -129,32 +227,21 @@ fn truncate_signature(trimmed: &str) -> String {
     }
 }
 
-fn make_symbol(kind: &str, name: &str, line: usize, trimmed: &str) -> OutlineSymbol {
-    OutlineSymbol {
-        kind: kind.to_string(),
-        name: name.to_string(),
-        line,
-        signature: truncate_signature(trimmed),
-    }
-}
-
-/// Advances block-comment state for C-style `/* ... */` comments and returns
-/// whether the line is comment-only and should be skipped.
 fn is_c_comment_line(trimmed: &str, in_block: &mut bool) -> bool {
     if *in_block {
-        if let Some(end_idx) = trimmed.find("*/") {
-            *in_block = false;
-            let rest = trimmed[end_idx + 2..].trim();
-            return rest.is_empty() || rest.starts_with("//");
-        }
-        return true;
+        let Some(end) = trimmed.find("*/") else {
+            return true;
+        };
+        *in_block = false;
+        let rest = trimmed[end + 2..].trim();
+        return rest.is_empty() || rest.starts_with("//");
     }
     if trimmed.is_empty() || trimmed.starts_with("//") {
         return true;
     }
-    if let Some(after_open) = trimmed.strip_prefix("/*") {
-        if let Some(end_idx) = after_open.find("*/") {
-            let rest = after_open[end_idx + 2..].trim();
+    if let Some(after) = trimmed.strip_prefix("/*") {
+        if let Some(end) = after.find("*/") {
+            let rest = after[end + 2..].trim();
             return rest.is_empty() || rest.starts_with("//");
         }
         *in_block = true;
@@ -163,386 +250,160 @@ fn is_c_comment_line(trimmed: &str, in_block: &mut bool) -> bool {
     false
 }
 
-fn regex_once(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
-    cell.get_or_init(|| Regex::new(pattern).expect("invalid outline regex"))
+fn compiled(
+    cell: &'static OnceLock<Vec<(&'static str, Regex)>>,
+    defs: RuleTable,
+) -> &'static [(&'static str, Regex)] {
+    cell.get_or_init(|| {
+        defs.iter()
+            .map(|&(k, p)| (k, Regex::new(p).expect("invalid outline regex")))
+            .collect()
+    })
 }
 
-fn extract_rust(content: &str) -> Vec<OutlineSymbol> {
-    static FN_RE: OnceLock<Regex> = OnceLock::new();
-    static STRUCT_RE: OnceLock<Regex> = OnceLock::new();
-    static ENUM_RE: OnceLock<Regex> = OnceLock::new();
-    static TRAIT_RE: OnceLock<Regex> = OnceLock::new();
-    static IMPL_RE: OnceLock<Regex> = OnceLock::new();
-    static MOD_RE: OnceLock<Regex> = OnceLock::new();
-    static TYPE_RE: OnceLock<Regex> = OnceLock::new();
-    static CONST_RE: OnceLock<Regex> = OnceLock::new();
-
-    let fn_re = regex_once(
-        &FN_RE,
-        r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+|async\s+|unsafe\s+|extern\s+(?:"[^"]*"\s+)?)*fn\s+([A-Za-z_][A-Za-z0-9_]*)"#,
-    );
-    let struct_re = regex_once(
-        &STRUCT_RE,
-        r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)",
-    );
-    let enum_re = regex_once(
-        &ENUM_RE,
-        r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)",
-    );
-    let trait_re = regex_once(
-        &TRAIT_RE,
-        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)",
-    );
-    let impl_re = regex_once(
-        &IMPL_RE,
-        r"^\s*(?:unsafe\s+)?impl(?:\s*<[^>]*>)?\s+(.+?)\s*(?:\{|where\b|$)",
-    );
-    let mod_re = regex_once(
-        &MOD_RE,
-        r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)",
-    );
-    let type_re = regex_once(
-        &TYPE_RE,
-        r"^\s*(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)",
-    );
-    let const_re = regex_once(
-        &CONST_RE,
-        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:",
-    );
-
-    let mut symbols = Vec::new();
-    let mut in_block = false;
-    for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if is_c_comment_line(trimmed, &mut in_block) || trimmed.starts_with('#') {
-            continue;
-        }
-        let line_no = idx + 1;
-        if let Some(c) = fn_re.captures(line) {
-            symbols.push(make_symbol("fn", &c[1], line_no, trimmed));
-        } else if let Some(c) = struct_re.captures(line) {
-            symbols.push(make_symbol("struct", &c[1], line_no, trimmed));
-        } else if let Some(c) = enum_re.captures(line) {
-            symbols.push(make_symbol("enum", &c[1], line_no, trimmed));
-        } else if let Some(c) = trait_re.captures(line) {
-            symbols.push(make_symbol("trait", &c[1], line_no, trimmed));
-        } else if let Some(c) = impl_re.captures(line) {
-            let name = c[1].trim().trim_end_matches('{').trim();
-            symbols.push(make_symbol("impl", name, line_no, trimmed));
-        } else if let Some(c) = mod_re.captures(line) {
-            symbols.push(make_symbol("mod", &c[1], line_no, trimmed));
-        } else if let Some(c) = type_re.captures(line) {
-            symbols.push(make_symbol("type", &c[1], line_no, trimmed));
-        } else if let Some(c) = const_re.captures(line) {
-            symbols.push(make_symbol("const", &c[1], line_no, trimmed));
-        }
+fn is_filtered_keyword(lang: Language, kind: &str, name: &str) -> bool {
+    match (lang, kind) {
+        (Language::TypeScript, "method") => matches!(
+            name,
+            "if" | "for"
+                | "while"
+                | "switch"
+                | "catch"
+                | "function"
+                | "return"
+                | "with"
+                | "do"
+                | "else"
+                | "super"
+        ),
+        (Language::Cpp, "fn") => matches!(
+            name,
+            "if" | "for"
+                | "while"
+                | "switch"
+                | "return"
+                | "sizeof"
+                | "catch"
+                | "delete"
+                | "new"
+                | "throw"
+                | "else"
+                | "do"
+        ),
+        _ => false,
     }
-    symbols
 }
 
-fn extract_typescript(content: &str) -> Vec<OutlineSymbol> {
-    static CLASS_RE: OnceLock<Regex> = OnceLock::new();
-    static IFACE_RE: OnceLock<Regex> = OnceLock::new();
-    static TYPE_RE: OnceLock<Regex> = OnceLock::new();
-    static ENUM_RE: OnceLock<Regex> = OnceLock::new();
-    static FN_RE: OnceLock<Regex> = OnceLock::new();
-    static ARROW_RE: OnceLock<Regex> = OnceLock::new();
-    static CONST_RE: OnceLock<Regex> = OnceLock::new();
-    static METHOD_RE: OnceLock<Regex> = OnceLock::new();
+fn extract_symbols(content: &str, lang: Language) -> Vec<OutlineSymbol> {
+    if matches!(lang, Language::Generic) {
+        return extract_generic(content);
+    }
+    static RS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    static TS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    static PY: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    static GO: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    static CPP: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
 
-    let class_re = regex_once(
-        &CLASS_RE,
-        r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)",
-    );
-    let iface_re = regex_once(
-        &IFACE_RE,
-        r"^\s*(?:export\s+)?(?:default\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)",
-    );
-    let type_re = regex_once(
-        &TYPE_RE,
-        r"^\s*(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*=",
-    );
-    let enum_re = regex_once(
-        &ENUM_RE,
-        r"^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)",
-    );
-    let fn_re = regex_once(
-        &FN_RE,
-        r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)",
-    );
-    let arrow_re = regex_once(
-        &ARROW_RE,
-        r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)",
-    );
-    let const_re = regex_once(
-        &CONST_RE,
-        r"^(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=",
-    );
-    let method_re = regex_once(
-        &METHOD_RE,
-        r"^\s+(?:(?:public|private|protected|static|async|override|readonly|get|set|abstract)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^{;]+)?\s*\{",
-    );
+    let (rules, c_comments, skip_hash) = match lang {
+        Language::Rust => (compiled(&RS, RUST_RULES), true, true),
+        Language::TypeScript => (compiled(&TS, TS_RULES), true, false),
+        Language::Python => (compiled(&PY, PY_RULES), false, true),
+        Language::Go => (compiled(&GO, GO_RULES), true, false),
+        Language::Cpp => (compiled(&CPP, CPP_RULES), true, true),
+        Language::Generic => unreachable!(),
+    };
 
     let mut symbols = Vec::new();
     let mut in_block = false;
+    let mut py_classes: Vec<usize> = Vec::new();
+
     for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
-        if is_c_comment_line(trimmed, &mut in_block) {
+        if (c_comments && is_c_comment_line(trimmed, &mut in_block))
+            || (!c_comments && trimmed.is_empty())
+            || (skip_hash && trimmed.starts_with('#'))
+        {
             continue;
         }
-        let line_no = idx + 1;
-        if let Some(c) = class_re.captures(line) {
-            symbols.push(make_symbol("class", &c[1], line_no, trimmed));
-        } else if let Some(c) = iface_re.captures(line) {
-            symbols.push(make_symbol("interface", &c[1], line_no, trimmed));
-        } else if let Some(c) = type_re.captures(line) {
-            symbols.push(make_symbol("type", &c[1], line_no, trimmed));
-        } else if let Some(c) = enum_re.captures(line) {
-            symbols.push(make_symbol("enum", &c[1], line_no, trimmed));
-        } else if let Some(c) = fn_re.captures(line) {
-            symbols.push(make_symbol("fn", &c[1], line_no, trimmed));
-        } else if let Some(c) = arrow_re.captures(line) {
-            symbols.push(make_symbol("fn", &c[1], line_no, trimmed));
-        } else if let Some(c) = const_re.captures(line) {
-            symbols.push(make_symbol("const", &c[1], line_no, trimmed));
-        } else if let Some(c) = method_re.captures(line) {
-            let name = &c[1];
-            if !is_js_keyword(name) {
-                symbols.push(make_symbol("method", name, line_no, trimmed));
+        let indent = if matches!(lang, Language::Python) {
+            let n = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            while py_classes.last().is_some_and(|&top| n <= top) {
+                py_classes.pop();
             }
-        }
-    }
-    symbols
-}
-
-fn is_js_keyword(name: &str) -> bool {
-    matches!(
-        name,
-        "if" | "for"
-            | "while"
-            | "switch"
-            | "catch"
-            | "function"
-            | "return"
-            | "with"
-            | "do"
-            | "else"
-            | "super"
-    )
-}
-
-fn extract_python(content: &str) -> Vec<OutlineSymbol> {
-    static CLASS_RE: OnceLock<Regex> = OnceLock::new();
-    static DEF_RE: OnceLock<Regex> = OnceLock::new();
-    static CONST_RE: OnceLock<Regex> = OnceLock::new();
-
-    let class_re = regex_once(&CLASS_RE, r"^(\s*)class\s+([A-Za-z_][A-Za-z0-9_]*)");
-    let def_re = regex_once(
-        &DEF_RE,
-        r"^(\s*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)",
-    );
-    let const_re = regex_once(&CONST_RE, r"^([A-Z][A-Z0-9_]+)\s*(?::[^=]+)?=");
-
-    let mut symbols = Vec::new();
-    let mut class_indents: Vec<usize> = Vec::new();
-
-    for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-        while let Some(&top) = class_indents.last() {
-            if indent <= top {
-                class_indents.pop();
-            } else {
+            n
+        } else {
+            0
+        };
+        for &(raw_kind, ref re) in rules {
+            if matches!(lang, Language::Cpp)
+                && raw_kind == "fn"
+                && trimmed[..trimmed.find('(').unwrap_or(trimmed.len())].contains('=')
+            {
+                continue;
+            }
+            let Some(cap) = re.captures(line) else {
+                continue;
+            };
+            let mut name = cap[1].trim();
+            if raw_kind == "impl" {
+                name = name.trim_end_matches('{').trim();
+            }
+            if is_filtered_keyword(lang, raw_kind, name) {
                 break;
             }
-        }
-
-        let line_no = idx + 1;
-        if let Some(c) = class_re.captures(line) {
-            class_indents.push(indent);
-            symbols.push(make_symbol("class", &c[2], line_no, trimmed));
-        } else if let Some(c) = def_re.captures(line) {
-            let kind = if class_indents.is_empty() {
-                "fn"
-            } else {
-                "method"
+            let kind = match (lang, raw_kind) {
+                (Language::Python, "class") => {
+                    py_classes.push(indent);
+                    "class"
+                }
+                (Language::Python, "fn") if !py_classes.is_empty() => "method",
+                (Language::Cpp, "fn") if name.contains("::") => "method",
+                _ => raw_kind,
             };
-            symbols.push(make_symbol(kind, &c[2], line_no, trimmed));
-        } else if let Some(c) = const_re.captures(line) {
-            symbols.push(make_symbol("const", &c[1], line_no, trimmed));
+            symbols.push(OutlineSymbol {
+                kind: kind.to_string(),
+                name: name.to_string(),
+                line: idx + 1,
+                signature: truncate_signature(trimmed),
+            });
+            break;
         }
     }
     symbols
-}
-
-fn extract_go(content: &str) -> Vec<OutlineSymbol> {
-    static METHOD_RE: OnceLock<Regex> = OnceLock::new();
-    static FN_RE: OnceLock<Regex> = OnceLock::new();
-    static STRUCT_RE: OnceLock<Regex> = OnceLock::new();
-    static IFACE_RE: OnceLock<Regex> = OnceLock::new();
-    static TYPE_RE: OnceLock<Regex> = OnceLock::new();
-    static CONST_RE: OnceLock<Regex> = OnceLock::new();
-
-    let method_re = regex_once(
-        &METHOD_RE,
-        r"^\s*func\s+\([^)]+\)\s+([A-Za-z_][A-Za-z0-9_]*)",
-    );
-    let fn_re = regex_once(&FN_RE, r"^\s*func\s+([A-Za-z_][A-Za-z0-9_]*)");
-    let struct_re = regex_once(
-        &STRUCT_RE,
-        r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\b",
-    );
-    let iface_re = regex_once(
-        &IFACE_RE,
-        r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+interface\b",
-    );
-    let type_re = regex_once(&TYPE_RE, r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+");
-    let const_re = regex_once(&CONST_RE, r"^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)\b");
-
-    let mut symbols = Vec::new();
-    let mut in_block = false;
-    for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if is_c_comment_line(trimmed, &mut in_block) {
-            continue;
-        }
-        let line_no = idx + 1;
-        if let Some(c) = method_re.captures(line) {
-            symbols.push(make_symbol("method", &c[1], line_no, trimmed));
-        } else if let Some(c) = fn_re.captures(line) {
-            symbols.push(make_symbol("fn", &c[1], line_no, trimmed));
-        } else if let Some(c) = struct_re.captures(line) {
-            symbols.push(make_symbol("struct", &c[1], line_no, trimmed));
-        } else if let Some(c) = iface_re.captures(line) {
-            symbols.push(make_symbol("interface", &c[1], line_no, trimmed));
-        } else if let Some(c) = type_re.captures(line) {
-            symbols.push(make_symbol("type", &c[1], line_no, trimmed));
-        } else if let Some(c) = const_re.captures(line) {
-            symbols.push(make_symbol("const", &c[1], line_no, trimmed));
-        }
-    }
-    symbols
-}
-
-fn extract_cpp(content: &str) -> Vec<OutlineSymbol> {
-    static CLASS_RE: OnceLock<Regex> = OnceLock::new();
-    static STRUCT_RE: OnceLock<Regex> = OnceLock::new();
-    static ENUM_RE: OnceLock<Regex> = OnceLock::new();
-    static NS_RE: OnceLock<Regex> = OnceLock::new();
-    static USING_RE: OnceLock<Regex> = OnceLock::new();
-    static TYPEDEF_RE: OnceLock<Regex> = OnceLock::new();
-    static FN_RE: OnceLock<Regex> = OnceLock::new();
-
-    let class_re = regex_once(
-        &CLASS_RE,
-        r"^\s*(?:template\s*<[^>]*>\s*)?class\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)*([A-Za-z_][A-Za-z0-9_]*)\s*(?::|\{|$)",
-    );
-    let struct_re = regex_once(
-        &STRUCT_RE,
-        r"^\s*(?:typedef\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::|\{|$)",
-    );
-    let enum_re = regex_once(
-        &ENUM_RE,
-        r"^\s*(?:typedef\s+)?enum(?:\s+class)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::|\{|$)",
-    );
-    let ns_re = regex_once(&NS_RE, r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_:]*)");
-    let using_re = regex_once(&USING_RE, r"^\s*using\s+([A-Za-z_][A-Za-z0-9_]*)\s*=");
-    let typedef_re = regex_once(
-        &TYPEDEF_RE,
-        r"^\s*typedef\s+.+?\s+([A-Za-z_][A-Za-z0-9_]*)\s*;",
-    );
-    let fn_re = regex_once(
-        &FN_RE,
-        r"^\s*(?:(?:static|inline|virtual|extern|constexpr|consteval|explicit|friend|unsigned|signed|const|volatile|struct|enum|class)\s+)*(?:[A-Za-z_][A-Za-z0-9_:<>,*&]*\s+)+([A-Za-z_~][A-Za-z0-9_:]*)\s*\([^;]*\)\s*(?:const|override|final|noexcept|\s)*(?:\{|;|$)",
-    );
-
-    let mut symbols = Vec::new();
-    let mut in_block = false;
-    for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if is_c_comment_line(trimmed, &mut in_block) || trimmed.starts_with('#') {
-            continue;
-        }
-        let line_no = idx + 1;
-        if let Some(c) = class_re.captures(line) {
-            symbols.push(make_symbol("class", &c[1], line_no, trimmed));
-        } else if let Some(c) = struct_re.captures(line) {
-            symbols.push(make_symbol("struct", &c[1], line_no, trimmed));
-        } else if let Some(c) = enum_re.captures(line) {
-            symbols.push(make_symbol("enum", &c[1], line_no, trimmed));
-        } else if let Some(c) = ns_re.captures(line) {
-            symbols.push(make_symbol("mod", &c[1], line_no, trimmed));
-        } else if let Some(c) = using_re.captures(line) {
-            symbols.push(make_symbol("type", &c[1], line_no, trimmed));
-        } else if let Some(c) = typedef_re.captures(line) {
-            symbols.push(make_symbol("type", &c[1], line_no, trimmed));
-        } else if !has_assign_before_paren(trimmed)
-            && let Some(c) = fn_re.captures(line)
-        {
-            let name = &c[1];
-            if !is_cpp_keyword(name) {
-                let kind = if name.contains("::") { "method" } else { "fn" };
-                symbols.push(make_symbol(kind, name, line_no, trimmed));
-            }
-        }
-    }
-    symbols
-}
-
-fn has_assign_before_paren(line: &str) -> bool {
-    let paren = line.find('(').unwrap_or(line.len());
-    line[..paren].contains('=')
-}
-
-fn is_cpp_keyword(name: &str) -> bool {
-    matches!(
-        name,
-        "if" | "for"
-            | "while"
-            | "switch"
-            | "return"
-            | "sizeof"
-            | "catch"
-            | "delete"
-            | "new"
-            | "throw"
-            | "else"
-            | "do"
-    )
 }
 
 fn extract_generic(content: &str) -> Vec<OutlineSymbol> {
-    static GENERIC_RE: OnceLock<Regex> = OnceLock::new();
-    let re = regex_once(
-        &GENERIC_RE,
-        r"^(?:pub\s+|export\s+|async\s+|static\s+)*(class|interface|struct|enum|trait|function|fn|def|func|type|module|mod|const)\s+([A-Za-z_][A-Za-z0-9_]*)",
-    );
-
-    let mut symbols = Vec::new();
-    for (idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.starts_with("//")
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with("--")
-            || trimmed.starts_with(';')
-        {
-            continue;
-        }
-        if let Some(c) = re.captures(trimmed) {
-            let kind = match &c[1] {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^(?:pub\s+|export\s+|async\s+|static\s+)*(class|interface|struct|enum|trait|function|fn|def|func|type|module|mod|const)\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("invalid outline regex")
+    });
+    content
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || ["#", "//", "/*", "--", ";"]
+                    .iter()
+                    .any(|p| trimmed.starts_with(p))
+            {
+                return None;
+            }
+            let cap = re.captures(trimmed)?;
+            let kind = match &cap[1] {
                 "function" | "def" | "func" => "fn",
                 "module" => "mod",
                 other => other,
             };
-            symbols.push(make_symbol(kind, &c[2], idx + 1, trimmed));
-        }
-    }
-    symbols
+            Some(OutlineSymbol {
+                kind: kind.to_string(),
+                name: cap[2].to_string(),
+                line: idx + 1,
+                signature: truncate_signature(trimmed),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -497,26 +499,112 @@ async fn poll_device_token(
     }
 }
 
-/// Explicitly opt-in helper that reads OpenCode CLI's local `auth.json` token.
+/// Status of a token read from OpenCode CLI's local credential store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpencodeTokenStatus {
+    Missing,
+    Active(String),
+    Expired(String),
+}
+
+#[derive(Clone, Debug)]
+struct OpencodeDbToken {
+    token: String,
+    expires_secs: Option<i64>,
+}
+
+type OpencodeDbCache = Mutex<Option<HashMap<String, Option<OpencodeDbToken>>>>;
+
+static OPENCODE_DB_CACHE: OnceLock<OpencodeDbCache> = OnceLock::new();
+static WARNED_OPENCODE_EXPIRED: AtomicBool = AtomicBool::new(false);
+
+fn opencode_cache() -> &'static OpencodeDbCache {
+    OPENCODE_DB_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clear the cached `opencode.db` credential snapshot (e.g. after `opencode auth login`).
+pub fn clear_opencode_token_cache() {
+    if let Ok(mut guard) = opencode_cache().lock() {
+        *guard = None;
+    }
+    WARNED_OPENCODE_EXPIRED.store(false, Ordering::Relaxed);
+}
+
+fn normalize_expires_secs(raw: i64) -> i64 {
+    if raw > 1_000_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    }
+}
+
+fn extract_expires_secs(entry: &Value) -> Option<i64> {
+    let raw = entry.get("expires")?;
+    let num = raw.as_i64().or_else(|| raw.as_f64().map(|f| f as i64))?;
+    Some(normalize_expires_secs(num))
+}
+
+fn token_status(tok: OpencodeDbToken) -> OpencodeTokenStatus {
+    if tok
+        .expires_secs
+        .is_some_and(|exp| exp <= Utc::now().timestamp())
+    {
+        OpencodeTokenStatus::Expired(tok.token)
+    } else {
+        OpencodeTokenStatus::Active(tok.token)
+    }
+}
+
+fn provider_candidates(provider: &str) -> Vec<String> {
+    let trimmed = provider.trim();
+    let normalized = normalize_provider_id(provider);
+    let mut keys = match normalized.as_str() {
+        "opencode-go" | "opencode-zen" => vec![
+            trimmed.to_string(),
+            normalized,
+            "opencode-go".to_string(),
+            "opencode".to_string(),
+        ],
+        _ => vec![trimmed.to_string(), normalized],
+    };
+    keys.retain(|k| !k.is_empty());
+    keys
+}
+
+/// Inspect OpenCode CLI's local `opencode.db` / `auth.json` token and expiry status.
+pub fn opencode_cli_token_status(provider: &str) -> OpencodeTokenStatus {
+    let Some(dir) = opencode_cli_data_dir() else {
+        return OpencodeTokenStatus::Missing;
+    };
+    if let Some(tok) = read_opencode_db_cached(&dir.join("opencode.db"), provider) {
+        return token_status(tok);
+    }
+    let json_path = dir.join("auth.json");
+    if let Ok(raw) = fs::read_to_string(json_path)
+        && let Some(tok) = parse_opencode_auth_json_entry(&raw, provider)
+    {
+        return token_status(tok);
+    }
+    OpencodeTokenStatus::Missing
+}
+
+/// Explicitly opt-in helper that reads OpenCode CLI's local `opencode.db` / `auth.json` token.
 ///
-/// Checks `$XDG_DATA_HOME/opencode/auth.json` or `$HOME/.local/share/opencode/auth.json`.
-/// Returns `None` silently if the file does not exist or does not contain a matching entry.
+/// Checks `$XDG_DATA_HOME/opencode/` or `$HOME/.local/share/opencode/`.
+/// Warns once to stderr if an OAuth token appears expired, still returning `Some(token)`.
 pub fn read_opencode_cli_token(provider: &str) -> Option<String> {
-    if let Some(dir) = opencode_cli_data_dir() {
-        let db_path = dir.join("opencode.db");
-        if db_path.is_file()
-            && let Some(token) = read_opencode_db_token(&db_path, provider)
-        {
-            return Some(token);
-        }
-        let json_path = dir.join("auth.json");
-        if let Ok(raw) = fs::read_to_string(json_path)
-            && let Some(token) = parse_opencode_auth_json(&raw, provider)
-        {
-            return Some(token);
+    match opencode_cli_token_status(provider) {
+        OpencodeTokenStatus::Missing => None,
+        OpencodeTokenStatus::Active(token) => Some(token),
+        OpencodeTokenStatus::Expired(token) => {
+            if !WARNED_OPENCODE_EXPIRED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "warning: OpenCode OAuth token appears expired; run `termx auth login opencode-go`"
+                );
+            }
+            Some(token)
         }
     }
-    None
 }
 
 fn opencode_cli_data_dir() -> Option<PathBuf> {
@@ -539,73 +627,91 @@ fn opencode_cli_data_dir() -> Option<PathBuf> {
     )
 }
 
-fn read_opencode_db_token(db_path: &Path, provider: &str) -> Option<String> {
-    let normalized = normalize_provider_id(provider);
-    let candidates: Vec<&str> = match normalized.as_str() {
-        "opencode-go" | "opencode-zen" => vec!["opencode-go", "opencode"],
-        other => vec![other],
-    };
+fn load_all_opencode_db_tokens(db_path: &Path) -> HashMap<String, Option<OpencodeDbToken>> {
+    let mut map = HashMap::new();
+    if !db_path.is_file() {
+        return map;
+    }
     let script = r#"
 import json, sqlite3, sys
-db_path = sys.argv[1]
-candidates = sys.argv[2:]
-con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-placeholders = ",".join("?" for _ in candidates)
+con = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 rows = con.execute(
-    f"SELECT integration_id, value FROM credential WHERE integration_id IN ({placeholders}) ORDER BY COALESCE(active, 0) DESC, COALESCE(time_updated, 0) DESC",
-    candidates,
+    "SELECT integration_id, value FROM credential ORDER BY COALESCE(active, 0) DESC, COALESCE(time_updated, 0) DESC"
 ).fetchall()
-for _, raw in rows:
+out = {}
+for iid, raw in rows:
+    if iid in out:
+        continue
     try:
         obj = json.loads(raw)
         tok = (obj.get("access") or obj.get("key") or "").strip()
         if tok:
-            print(tok)
-            sys.exit(0)
+            exp = obj.get("expires")
+            out[iid] = {"token": tok, "expires": exp if isinstance(exp, (int, float)) else None}
     except Exception:
         pass
+print(json.dumps(out))
 "#;
-    let mut cmd = std::process::Command::new("python3");
-    cmd.arg("-c").arg(script).arg(db_path);
-    for c in candidates {
-        cmd.arg(c);
-    }
-    let out = cmd
+    let Ok(out) = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(db_path)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
-        .ok()?;
+    else {
+        return map;
+    };
     if !out.status.success() {
-        return None;
+        return map;
     }
-    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if token.is_empty() { None } else { Some(token) }
+    let Ok(Value::Object(entries)) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return map;
+    };
+    for (id, entry) in entries {
+        let token = entry
+            .get("token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|t| OpencodeDbToken {
+                token: t.to_string(),
+                expires_secs: extract_expires_secs(&entry),
+            });
+        map.insert(id, token);
+    }
+    map
+}
+
+fn read_opencode_db_cached(db_path: &Path, provider: &str) -> Option<OpencodeDbToken> {
+    let mut guard = opencode_cache().lock().ok()?;
+    let cache = guard.get_or_insert_with(|| load_all_opencode_db_tokens(db_path));
+    let keys = provider_candidates(provider);
+    for key in &keys {
+        if let Some(entry) = cache.get(key) {
+            return entry.clone();
+        }
+    }
+    None
 }
 
 /// Parse an OpenCode CLI `auth.json` payload and extract the `"access"` or `"key"` token.
+#[cfg(test)]
 pub fn parse_opencode_auth_json(raw: &str, provider: &str) -> Option<String> {
+    parse_opencode_auth_json_entry(raw, provider).map(|entry| entry.token)
+}
+
+fn parse_opencode_auth_json_entry(raw: &str, provider: &str) -> Option<OpencodeDbToken> {
     let root: Value = serde_json::from_str(raw).ok()?;
     let obj = root.as_object()?;
-    let normalized = normalize_provider_id(provider);
-
-    let candidates: Vec<&str> = match normalized.as_str() {
-        "opencode-go" | "opencode-zen" => vec![
-            provider.trim(),
-            normalized.as_str(),
-            "opencode-go",
-            "opencode",
-        ],
-        _ => vec![provider.trim(), normalized.as_str()],
-    };
-
-    for key in candidates {
-        if key.is_empty() {
-            continue;
-        }
-        if let Some(entry) = obj.get(key)
+    for key in provider_candidates(provider) {
+        if let Some(entry) = obj.get(&key)
             && let Some(token) = extract_opencode_token(entry)
         {
-            return Some(token);
+            return Some(OpencodeDbToken {
+                token,
+                expires_secs: extract_expires_secs(entry),
+            });
         }
     }
     None
@@ -619,6 +725,168 @@ fn extract_opencode_token(entry: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|val| !val.is_empty())
         .map(ToString::to_string)
+}
+
+/// Inputs for unified provider/base-URL/API/key/model resolution.
+#[derive(Clone, Debug)]
+pub struct EndpointSpec<'a> {
+    pub explicit_provider: Option<&'a str>,
+    pub explicit_api: Option<&'a str>,
+    pub explicit_base_url: Option<&'a str>,
+    pub explicit_api_key: Option<&'a str>,
+    pub explicit_model: Option<&'a str>,
+    pub config_base_url: Option<&'a str>,
+    pub config_api_key: Option<&'a str>,
+    pub config_model: Option<&'a str>,
+    pub use_opencode_auth: bool,
+    pub allow_auto_select: bool,
+}
+
+/// Resolved LLM endpoint parameters produced by [`resolve_endpoint`].
+#[derive(Clone, Debug)]
+pub struct ResolvedEndpoint {
+    pub provider: Option<String>,
+    pub base_url: String,
+    pub api: ApiFlavor,
+    pub api_key: String,
+    pub model: Option<String>,
+    pub default_model: String,
+}
+
+/// Resolve provider preset, base URL, API flavor, API key, and model in one place.
+pub fn resolve_endpoint(spec: &EndpointSpec<'_>) -> Result<ResolvedEndpoint> {
+    let env_key = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let non_empty = |val: Option<&str>| {
+        val.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+    };
+    let requested_api = match non_empty(spec.explicit_api) {
+        Some(value) => Some(ApiFlavor::parse(&value).ok_or_else(|| {
+            anyhow::anyhow!("unknown API flavor '{}' (chat|responses|messages)", value)
+        })?),
+        None => None,
+    };
+
+    let explicit_provider = non_empty(spec.explicit_provider);
+    let has_explicit_base =
+        non_empty(spec.explicit_base_url).is_some() || non_empty(spec.config_base_url).is_some();
+    let auth_store = AuthStore::load();
+    let can_auto_select = spec.allow_auto_select
+        && explicit_provider.is_none()
+        && !has_explicit_base
+        && env_key("OPENAI_API_KEY").is_none()
+        && env_key("ANTHROPIC_API_KEY").is_none()
+        && env_key("OPENAI_BASE_URL").is_none()
+        && env_key("ANTHROPIC_BASE_URL").is_none();
+
+    let auto_provider = if can_auto_select {
+        if env_key("OPENCODE_API_KEY").is_some()
+            || env_key("OPENCODE_ZEN_API_KEY").is_some()
+            || auth_store.token("opencode-go").is_some()
+        {
+            Some("opencode-go".to_string())
+        } else if let Some((id, _)) = auth_store
+            .providers()
+            .into_iter()
+            .find(|(id, _)| resolve_preset(id).is_some())
+        {
+            Some(id)
+        } else if spec.use_opencode_auth && read_opencode_cli_token("opencode-go").is_some() {
+            Some("opencode-go".to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let provider_name = explicit_provider.or(auto_provider);
+    let preset = provider_name.as_deref().and_then(resolve_preset);
+    let provider = preset.as_ref().map(|p| p.id.to_string()).or(provider_name);
+
+    let preset_base = preset.as_ref().map(|p| {
+        if p.id == "opencode-go" {
+            opencode_go_base_url()
+        } else {
+            p.base_url.to_string()
+        }
+    });
+    let env_base = match requested_api.or_else(|| preset.as_ref().map(|p| p.api)) {
+        Some(ApiFlavor::Messages) => {
+            env_key("ANTHROPIC_BASE_URL").or_else(|| env_key("OPENAI_BASE_URL"))
+        }
+        _ => env_key("OPENAI_BASE_URL").or_else(|| env_key("ANTHROPIC_BASE_URL")),
+    };
+    let anthropic_only =
+        env_key("ANTHROPIC_API_KEY").is_some() && env_key("OPENAI_API_KEY").is_none();
+    let base_url = non_empty(spec.explicit_base_url)
+        .or(env_base)
+        .or_else(|| non_empty(spec.config_base_url))
+        .or(preset_base)
+        .unwrap_or_else(|| {
+            requested_api
+                .unwrap_or(if anthropic_only {
+                    ApiFlavor::Messages
+                } else {
+                    ApiFlavor::Chat
+                })
+                .default_base_url()
+                .to_string()
+        });
+
+    let api = requested_api
+        .or_else(|| preset.as_ref().map(|p| p.api))
+        .unwrap_or_else(|| {
+            if base_url.to_lowercase().contains("anthropic") || anthropic_only {
+                ApiFlavor::Messages
+            } else {
+                ApiFlavor::Chat
+            }
+        });
+
+    let preset_api_key = preset.as_ref().and_then(|p| {
+        p.env_keys
+            .iter()
+            .find_map(|key| env_key(key))
+            .or_else(|| auth_store.token(p.id))
+            .or_else(|| {
+                spec.use_opencode_auth
+                    .then(|| read_opencode_cli_token(p.id))
+                    .flatten()
+            })
+    });
+    let fallback_env_key = if preset.is_some() {
+        None
+    } else {
+        match api {
+            ApiFlavor::Messages => {
+                env_key("ANTHROPIC_API_KEY").or_else(|| env_key("OPENAI_API_KEY"))
+            }
+            ApiFlavor::Chat | ApiFlavor::Responses => env_key("OPENAI_API_KEY"),
+        }
+    };
+    let api_key = non_empty(spec.explicit_api_key)
+        .or(preset_api_key)
+        .or(fallback_env_key)
+        .or_else(|| env_key("TERMX_API_KEY"))
+        .or_else(|| non_empty(spec.config_api_key))
+        .unwrap_or_default();
+
+    let default_model = preset
+        .as_ref()
+        .map(|p| p.default_model.to_string())
+        .unwrap_or_else(|| api.default_model().to_string());
+    let model = non_empty(spec.explicit_model).or_else(|| non_empty(spec.config_model));
+
+    Ok(ResolvedEndpoint {
+        provider,
+        base_url,
+        api,
+        api_key,
+        model,
+        default_model,
+    })
 }
 
 /// Metadata for a model returned by a provider's `/models` endpoint.

@@ -88,6 +88,7 @@ pub struct App {
     context_window: Option<u64>,
     collapse_tools: Arc<AtomicBool>,
     last_tool_output: Arc<Mutex<Option<(String, String)>>>,
+    loader: Arc<ui::Loader>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -119,150 +120,50 @@ impl App {
             eprintln!("warning: profile '{}' not found in config", name);
         }
 
+        let env_key = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let api_hint = cli
             .api
             .clone()
             .or_else(|| profile.and_then(|p| p.api.clone()))
             .or_else(|| config.api.clone())
-            .or_else(|| std::env::var("TERMX_API").ok());
-        let requested_api = match api_hint.as_deref() {
-            Some(value) => Some(crate::llm_client::ApiFlavor::parse(value).ok_or_else(|| {
-                anyhow::anyhow!("unknown API flavor '{}' (chat|responses|messages)", value)
-            })?),
-            None => None,
-        };
-        let env_key = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-        let explicit_provider = cli
-            .provider
-            .as_deref()
-            .or_else(|| profile.and_then(|p| p.provider.as_deref()))
-            .or(config.provider.as_deref());
-        let use_opencode_auth =
-            cli.use_opencode_auth || config.auth_source.as_deref() != Some("none");
-        let auth_store = crate::providers::AuthStore::load();
-        let can_auto_select = explicit_provider.is_none()
-            && env_key("OPENAI_API_KEY").is_none()
-            && env_key("ANTHROPIC_API_KEY").is_none()
-            && env_key("OPENAI_BASE_URL").is_none()
-            && env_key("ANTHROPIC_BASE_URL").is_none()
-            && config.base_url.is_none()
-            && profile.and_then(|p| p.base_url.as_ref()).is_none();
-        let auto_provider: Option<String> = if can_auto_select {
-            if env_key("OPENCODE_API_KEY").is_some()
-                || env_key("OPENCODE_ZEN_API_KEY").is_some()
-                || auth_store.token("opencode-go").is_some()
-            {
-                Some("opencode-go".to_string())
-            } else if let Some((id, _)) = auth_store
-                .providers()
-                .into_iter()
-                .find(|(id, _)| crate::providers::resolve_preset(id).is_some())
-            {
-                Some(id)
-            } else if use_opencode_auth
-                && crate::providers::read_opencode_cli_token("opencode-go").is_some()
-            {
-                Some("opencode-go".to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let provider_name: Option<String> = explicit_provider.map(String::from).or(auto_provider);
-        let preset = provider_name
-            .as_deref()
-            .and_then(crate::providers::resolve_preset);
-        let active_provider = preset.as_ref().map(|p| p.id.to_string()).or(provider_name);
-        let preset_base_url = preset.as_ref().map(|p| {
-            if p.id == "opencode-go" {
-                crate::providers::opencode_go_base_url()
-            } else {
-                p.base_url.to_string()
-            }
-        });
-        let env_base = match requested_api.or_else(|| preset.as_ref().map(|p| p.api)) {
-            Some(crate::llm_client::ApiFlavor::Messages) => {
-                env_key("ANTHROPIC_BASE_URL").or_else(|| env_key("OPENAI_BASE_URL"))
-            }
-            Some(_) => env_key("OPENAI_BASE_URL").or_else(|| env_key("ANTHROPIC_BASE_URL")),
-            None => env_key("OPENAI_BASE_URL").or_else(|| env_key("ANTHROPIC_BASE_URL")),
-        };
-        let base_url = env_base
-            .or_else(|| profile.and_then(|p| p.base_url.clone()))
-            .or_else(|| config.base_url.clone())
-            .or(preset_base_url)
-            .unwrap_or_else(|| {
-                let anthropic_only = std::env::var("ANTHROPIC_API_KEY").is_ok()
-                    && std::env::var("OPENAI_API_KEY").is_err();
-                requested_api
-                    .unwrap_or(if anthropic_only {
-                        crate::llm_client::ApiFlavor::Messages
-                    } else {
-                        crate::llm_client::ApiFlavor::Chat
-                    })
-                    .default_base_url()
-                    .to_string()
-            });
-        let api = requested_api
-            .or_else(|| preset.as_ref().map(|p| p.api))
-            .unwrap_or_else(|| {
-                let anthropic_base = base_url.to_lowercase().contains("anthropic");
-                let anthropic_only = std::env::var("ANTHROPIC_API_KEY").is_ok()
-                    && std::env::var("OPENAI_API_KEY").is_err();
-                if anthropic_base || anthropic_only {
-                    crate::llm_client::ApiFlavor::Messages
-                } else {
-                    crate::llm_client::ApiFlavor::Chat
-                }
-            });
+            .or_else(|| env_key("TERMX_API"));
         let profile_api_key = profile
             .and_then(|p| p.api_key_env.as_deref())
             .and_then(env_key)
             .or_else(|| profile.and_then(|p| p.api_key.clone()));
-        let preset_api_key = preset.as_ref().and_then(|p| {
-            p.env_keys
-                .iter()
-                .find_map(|key| env_key(key))
-                .or_else(|| auth_store.token(p.id))
-                .or_else(|| {
-                    if use_opencode_auth {
-                        crate::providers::read_opencode_cli_token(p.id)
-                    } else {
-                        None
-                    }
-                })
-        });
-        let fallback_env_key = if preset.is_some() {
-            None
-        } else {
-            match api {
-                crate::llm_client::ApiFlavor::Messages => {
-                    env_key("ANTHROPIC_API_KEY").or_else(|| env_key("OPENAI_API_KEY"))
-                }
-                crate::llm_client::ApiFlavor::Chat | crate::llm_client::ApiFlavor::Responses => {
-                    env_key("OPENAI_API_KEY")
-                }
-            }
-        };
-        let api_key = profile_api_key
-            .or(preset_api_key)
-            .or(fallback_env_key)
-            .or_else(|| env_key("TERMX_API_KEY"))
-            .or_else(|| config.api_key.clone())
-            .unwrap_or_default();
-        let requested_model = cli
+        let explicit_model = cli
             .model
             .clone()
-            .or_else(|| std::env::var("OPENAI_MODEL").ok())
-            .or_else(|| std::env::var("ANTHROPIC_MODEL").ok())
-            .or_else(|| std::env::var("TERMX_MODEL").ok())
+            .or_else(|| env_key("OPENAI_MODEL"))
+            .or_else(|| env_key("ANTHROPIC_MODEL"))
+            .or_else(|| env_key("TERMX_MODEL"))
             .or_else(|| {
                 profile
                     .map(|p| p.model.clone())
                     .filter(|m| !m.trim().is_empty())
-            })
-            .or_else(|| config.model.clone());
+            });
+        let use_opencode_auth =
+            cli.use_opencode_auth || config.auth_source.as_deref() != Some("none");
+        let endpoint = crate::providers::resolve_endpoint(&crate::providers::EndpointSpec {
+            explicit_provider: cli
+                .provider
+                .as_deref()
+                .or_else(|| profile.and_then(|p| p.provider.as_deref()))
+                .or(config.provider.as_deref()),
+            explicit_api: api_hint.as_deref(),
+            explicit_base_url: profile.and_then(|p| p.base_url.as_deref()),
+            explicit_api_key: profile_api_key.as_deref(),
+            explicit_model: explicit_model.as_deref(),
+            config_base_url: config.base_url.as_deref(),
+            config_api_key: config.api_key.as_deref(),
+            config_model: config.model.as_deref(),
+            use_opencode_auth,
+            allow_auto_select: true,
+        })?;
+        let active_provider = endpoint.provider;
+        let base_url = endpoint.base_url;
+        let api = endpoint.api;
+        let api_key = endpoint.api_key;
         let max_output_tokens = profile
             .and_then(|p| p.max_output_tokens)
             .or(config.max_output_tokens)
@@ -306,11 +207,11 @@ impl App {
             }
         }
 
-        let model = requested_model
+        let model = endpoint
+            .model
             .clone()
             .or_else(|| session.model.clone())
-            .or_else(|| preset.as_ref().map(|p| p.default_model.to_string()))
-            .unwrap_or_else(|| api.default_model().to_string());
+            .unwrap_or_else(|| endpoint.default_model.clone());
         session.set_model(Some(&model));
 
         let wants_mcp = matches!(&cli.action, Action::Interactive | Action::Run(_));
@@ -485,6 +386,7 @@ impl App {
             hooks: config.hooks.clone(),
             role_llms,
             stream_bash: interactive && cli.stream,
+            cwd: worktree.as_ref().map(|wt| wt.path.clone()),
         };
 
         let llm = crate::llm_client::LlmClient::with_options(
@@ -520,12 +422,14 @@ impl App {
             cli.collapse_tools || config.ui.collapse_tools.unwrap_or(false),
         ));
         let last_tool_output: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        let loader = ui::Loader::start(interactive, "");
         let sink = if interactive {
             console_sink_with(
                 false,
                 cli.verbose,
                 collapse_tools.clone(),
                 last_tool_output.clone(),
+                loader.clone(),
             )
         } else {
             match cli.output_format {
@@ -534,6 +438,7 @@ impl App {
                     cli.verbose,
                     collapse_tools.clone(),
                     last_tool_output.clone(),
+                    ui::Loader::start(false, ""),
                 ),
                 OutputFormat::Json => noop_sink(),
                 OutputFormat::StreamJson => stream_json_sink(),
@@ -592,6 +497,7 @@ impl App {
             context_window,
             collapse_tools,
             last_tool_output,
+            loader,
         })
     }
 
@@ -725,6 +631,7 @@ impl App {
             let (prompt, images) = self.expand_file_refs(input);
             self.run_prompt(prompt, images).await;
         }
+        self.loader.stop();
         self.finish_worktree(false);
         Ok(0)
     }
@@ -732,8 +639,7 @@ impl App {
     async fn run_prompt(&mut self, prompt: String, images: Vec<ImageAttachment>) {
         self.cancel.reset();
         self.agent.clear_auto_approve();
-        print!("{} ", ui::cyan("Agent ›"));
-        io::stdout().flush().ok();
+        self.loader.set_label("thinking…");
         let cancel = self.cancel.clone();
         let future = self
             .agent
@@ -745,6 +651,7 @@ impl App {
                 Err(anyhow!("interrupted"))
             }
         };
+        self.loader.pause();
         match outcome {
             Ok(text) => {
                 if text.trim().is_empty() {
@@ -1025,6 +932,7 @@ impl App {
                     if !status.success() {
                         return Ok(status.code().unwrap_or(1));
                     }
+                    crate::providers::clear_opencode_token_cache();
                     if crate::providers::read_opencode_cli_token(target).is_some() {
                         println!(
                             "{} OpenCode OAuth session is active (termx will use it automatically)",
@@ -1405,41 +1313,29 @@ impl App {
                 }
             }
             "plan" => {
-                let on = match args {
-                    "on" | "true" | "1" => true,
-                    "off" | "false" | "0" => false,
-                    "" => !self.plan_mode,
-                    _ => {
-                        ui::warn("usage: /plan [on|off]");
-                        return Ok(Flow::Continue);
-                    }
+                let Some(on) = parse_toggle(args, self.plan_mode, "/plan [on|off]") else {
+                    return Ok(Flow::Continue);
                 };
                 self.set_plan_mode(on);
-                if on {
-                    println!("{}", ui::yellow("plan mode on (read-only)"));
+                let msg = if on {
+                    ui::yellow("plan mode on (read-only)")
                 } else {
-                    println!("{}", ui::green("plan mode off (build mode)"));
-                }
+                    ui::green("plan mode off (build mode)")
+                };
+                println!("{}", msg);
             }
             "collapse" => {
-                let on = match args {
-                    "on" | "true" | "1" => true,
-                    "off" | "false" | "0" => false,
-                    "" => !self.collapse_tools.load(Ordering::Relaxed),
-                    _ => {
-                        ui::warn("usage: /collapse [on|off]");
-                        return Ok(Flow::Continue);
-                    }
+                let current = self.collapse_tools.load(Ordering::Relaxed);
+                let Some(on) = parse_toggle(args, current, "/collapse [on|off]") else {
+                    return Ok(Flow::Continue);
                 };
                 self.collapse_tools.store(on, Ordering::Relaxed);
-                if on {
-                    println!(
-                        "{}",
-                        ui::green("collapsed tool output on (use /expand for full last output)")
-                    );
+                let msg = if on {
+                    "collapsed tool output on (use /expand for full last output)"
                 } else {
-                    println!("{}", ui::green("collapsed tool output off"));
-                }
+                    "collapsed tool output off"
+                };
+                println!("{}", ui::green(msg));
             }
             "expand" | "last" => {
                 let saved = self.last_tool_output.lock().ok().and_then(|g| g.clone());
@@ -1452,31 +1348,26 @@ impl App {
                 }
             }
             "yolo" => {
-                let on = match args {
-                    "on" | "true" | "1" => true,
-                    "off" | "false" | "0" => false,
-                    "" => self.agent.options().permissions.mode != PermissionMode::Allow,
-                    _ => {
-                        ui::warn("usage: /yolo [on|off]");
-                        return Ok(Flow::Continue);
-                    }
+                let current = self.agent.options().permissions.mode == PermissionMode::Allow;
+                let Some(on) = parse_toggle(args, current, "/yolo [on|off]") else {
+                    return Ok(Flow::Continue);
                 };
                 if on {
                     self.set_plan_mode(false);
-                    self.base_mode = PermissionMode::Allow;
-                    self.agent
-                        .options_mut()
-                        .permissions
-                        .set_mode(PermissionMode::Allow);
-                    println!("{}", ui::yellow("auto-approve on"));
-                } else {
-                    self.base_mode = PermissionMode::Ask;
-                    self.agent
-                        .options_mut()
-                        .permissions
-                        .set_mode(PermissionMode::Ask);
-                    println!("{}", ui::green("auto-approve off"));
                 }
+                let mode = if on {
+                    PermissionMode::Allow
+                } else {
+                    PermissionMode::Ask
+                };
+                self.base_mode = mode;
+                self.agent.options_mut().permissions.set_mode(mode);
+                let msg = if on {
+                    ui::yellow("auto-approve on")
+                } else {
+                    ui::green("auto-approve off")
+                };
+                println!("{}", msg);
             }
             "permissions" => {
                 if args.is_empty() {
@@ -1934,29 +1825,26 @@ impl App {
             ));
             return Ok(());
         };
-        let base_url = if preset.id == "opencode-go" {
+        let preset_base = if preset.id == "opencode-go" {
             crate::providers::opencode_go_base_url()
         } else {
             preset.base_url.to_string()
         };
-        let api = preset.api;
-        let model = preset.default_model.to_string();
-        let env_key = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let use_opencode_auth =
             self.cli.use_opencode_auth || self.config.auth_source.as_deref() != Some("none");
-        let api_key = preset
-            .env_keys
-            .iter()
-            .find_map(|key| env_key(key))
-            .or_else(|| crate::providers::AuthStore::load().token(preset.id))
-            .or_else(|| {
-                if use_opencode_auth {
-                    crate::providers::read_opencode_cli_token(preset.id)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
+        let endpoint = crate::providers::resolve_endpoint(&crate::providers::EndpointSpec {
+            explicit_provider: Some(preset.id),
+            explicit_api: None,
+            explicit_base_url: Some(&preset_base),
+            explicit_api_key: None,
+            explicit_model: None,
+            config_base_url: None,
+            config_api_key: None,
+            config_model: None,
+            use_opencode_auth,
+            allow_auto_select: false,
+        })?;
+        let model = endpoint.default_model;
         let reasoning_effort = self
             .cli
             .reasoning
@@ -1967,25 +1855,23 @@ impl App {
         } else {
             self.config.thinking_budget_tokens
         };
-        let prompt_cache = !self.cli.no_cache && self.config.prompt_cache();
         let client = crate::llm_client::LlmClient::with_options(
-            base_url.clone(),
-            api_key.clone(),
+            endpoint.base_url.clone(),
+            endpoint.api_key.clone(),
             model.clone(),
             self.config.request_timeout_secs.unwrap_or(120),
             self.config.max_retries.unwrap_or(3),
             self.config.temperature,
         )?
-        .with_api(api)
+        .with_api(endpoint.api)
         .with_max_output_tokens(self.config.max_output_tokens.unwrap_or(8192))
         .with_reasoning_effort(reasoning_effort)
         .with_thinking_budget(thinking_budget_tokens)
-        .with_prompt_cache(prompt_cache)
+        .with_prompt_cache(!self.cli.no_cache && self.config.prompt_cache())
         .with_session_id(&self.session.id);
-        let shared: Arc<dyn LlmClientTrait + Send + Sync> = Arc::new(client);
-        self.agent.set_llm(shared);
-        self.base_url = base_url;
-        self.api_key = api_key.clone();
+        self.agent.set_llm(Arc::new(client));
+        self.base_url = endpoint.base_url;
+        self.api_key = endpoint.api_key.clone();
         self.active_provider = Some(preset.id.to_string());
         self.active_profile = None;
         self.session.set_model(Some(&model));
@@ -1995,7 +1881,7 @@ impl App {
             ui::bold(preset.id),
             ui::bold(&model)
         );
-        if preset.requires_key && api_key.is_empty() {
+        if preset.requires_key && self.api_key.is_empty() {
             ui::warn(format!(
                 "no API key configured for '{}'; run `termx auth login {}` or set {}",
                 preset.id,
@@ -2251,6 +2137,7 @@ pub fn console_sink() -> EventSink {
         false,
         Arc::new(AtomicBool::new(false)),
         Arc::new(Mutex::new(None)),
+        ui::Loader::start(false, ""),
     )
 }
 
@@ -2262,6 +2149,7 @@ pub fn headless_sink() -> EventSink {
         false,
         Arc::new(AtomicBool::new(false)),
         Arc::new(Mutex::new(None)),
+        ui::Loader::start(false, ""),
     )
 }
 
@@ -2270,11 +2158,20 @@ fn console_sink_with(
     show_reasoning: bool,
     collapse_tools: Arc<AtomicBool>,
     last_tool_output: Arc<Mutex<Option<(String, String)>>>,
+    loader: Arc<ui::Loader>,
 ) -> EventSink {
     Arc::new(move |event: AgentEvent| {
         let collapsed = collapse_tools.load(Ordering::Relaxed);
+        let emit_line = |line: &str| {
+            if tool_stderr {
+                eprintln!("{}", line);
+            } else {
+                println!("{}", line);
+            }
+        };
         match event {
             AgentEvent::TextDelta(text) => {
+                loader.pause();
                 print!("{}", text);
                 io::stdout().flush().ok();
             }
@@ -2284,12 +2181,8 @@ fn console_sink_with(
                 }
                 let preview = ui::preview_lines(text.trim(), 4);
                 if !preview.is_empty() {
-                    let formatted = ui::format_reasoning_delta(&preview);
-                    if tool_stderr {
-                        eprintln!("\n{}", formatted);
-                    } else {
-                        println!("\n{}", formatted);
-                    }
+                    loader.pause();
+                    emit_line(&format!("\n{}", ui::format_reasoning_delta(&preview)));
                 }
             }
             AgentEvent::Assistant {
@@ -2297,6 +2190,7 @@ fn console_sink_with(
                 streamed,
                 tool_calls,
             } => {
+                loader.pause();
                 if !streamed
                     && let Some(content) = &content
                     && !content.trim().is_empty()
@@ -2314,21 +2208,23 @@ fn console_sink_with(
                 }
             }
             AgentEvent::ToolStart { name, args } => {
-                let summary = ui::args_summary(&name, &args);
-                let line = ui::format_tool_start(&name, &summary);
-                if tool_stderr {
-                    eprintln!("{}", line);
-                } else {
-                    println!("{}", line);
-                    if !collapsed
-                        && name == "edit_file"
-                        && let (Some(old), Some(new)) = (
-                            args.get("old_str").and_then(|v| v.as_str()),
-                            args.get("new_str").and_then(|v| v.as_str()),
-                        )
-                    {
-                        crate::utils::display_diff_side_by_side(old, new);
-                    }
+                loader.pause();
+                emit_line(&ui::format_tool_start(
+                    &name,
+                    &ui::args_summary(&name, &args),
+                ));
+                if !tool_stderr
+                    && !collapsed
+                    && name == "edit_file"
+                    && let (Some(old), Some(new)) = (
+                        args.get("old_str").and_then(|v| v.as_str()),
+                        args.get("new_str").and_then(|v| v.as_str()),
+                    )
+                {
+                    crate::utils::display_diff_side_by_side(old, new);
+                }
+                if collapsed || name != "bash" {
+                    loader.set_label(&format!("running {}…", name));
                 }
             }
             AgentEvent::ToolEnd {
@@ -2338,6 +2234,7 @@ fn console_sink_with(
                 duration_ms,
                 telemetry,
             } => {
+                loader.pause();
                 if let Ok(mut slot) = last_tool_output.lock() {
                     *slot = Some((name.clone(), output.clone()));
                 }
@@ -2349,12 +2246,9 @@ fn console_sink_with(
                         telemetry.as_deref(),
                     );
                     if !line.trim().is_empty() {
-                        if tool_stderr {
-                            eprintln!("{}", line);
-                        } else {
-                            println!("{}", line);
-                        }
+                        emit_line(&line);
                     }
+                    loader.set_label("thinking…");
                     return;
                 }
                 let mut text = String::new();
@@ -2368,14 +2262,10 @@ fn console_sink_with(
                     )));
                 }
                 text.push_str(&ui::format_tool_end(&output, is_error));
-                if text.trim().is_empty() {
-                    return;
+                if !text.trim().is_empty() {
+                    emit_line(&text);
                 }
-                if tool_stderr {
-                    eprintln!("{}", text);
-                } else {
-                    println!("{}", text);
-                }
+                loader.set_label("thinking…");
             }
             AgentEvent::ToolOutput { name: _, chunk } => {
                 if collapsed {
@@ -2385,6 +2275,7 @@ fn console_sink_with(
                 if formatted.is_empty() {
                     return;
                 }
+                loader.pause();
                 if tool_stderr {
                     eprint!("{}", formatted);
                     io::stderr().flush().ok();
@@ -2394,19 +2285,12 @@ fn console_sink_with(
                 }
             }
             AgentEvent::SubagentEvent { label, detail } => {
-                let line = ui::format_subagent_event(&label, &detail);
-                if tool_stderr {
-                    eprintln!("{}", line);
-                } else {
-                    println!("{}", line);
-                }
+                loader.pause();
+                emit_line(&ui::format_subagent_event(&label, &detail));
             }
             AgentEvent::Info(message) => {
-                if tool_stderr {
-                    eprintln!("{}", ui::dim(message));
-                } else {
-                    ui::info(message);
-                }
+                loader.pause();
+                emit_line(&ui::dim(message));
             }
             AgentEvent::Usage(_) => {}
             AgentEvent::Compacted {
@@ -2414,15 +2298,11 @@ fn console_sink_with(
                 after_chars,
                 messages_removed,
             } => {
-                let message = format!(
+                loader.pause();
+                emit_line(&ui::dim(format!(
                     "compacted context: {} → {} chars ({} messages removed)",
                     before_chars, after_chars, messages_removed
-                );
-                if tool_stderr {
-                    eprintln!("{}", ui::dim(message));
-                } else {
-                    ui::info(message);
-                }
+                )));
             }
         }
     })
@@ -2598,6 +2478,18 @@ fn refresh_system_prompt(session: &mut Session, prompt: &str) {
         session
             .messages
             .insert(0, Message::system(prompt.to_string()));
+    }
+}
+
+fn parse_toggle(args: &str, current: bool, usage: &str) -> Option<bool> {
+    match args {
+        "on" | "true" | "1" => Some(true),
+        "off" | "false" | "0" => Some(false),
+        "" => Some(!current),
+        _ => {
+            ui::warn(format!("usage: {}", usage));
+            None
+        }
     }
 }
 

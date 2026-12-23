@@ -118,6 +118,7 @@ pub struct AgentOptions {
     pub hooks: HooksConfig,
     pub role_llms: HashMap<String, Arc<dyn LlmClientTrait + Send + Sync>>,
     pub stream_bash: bool,
+    pub cwd: Option<PathBuf>,
 }
 
 impl Default for AgentOptions {
@@ -141,6 +142,7 @@ impl Default for AgentOptions {
             hooks: HooksConfig::default(),
             role_llms: HashMap::new(),
             stream_bash: false,
+            cwd: None,
         }
     }
 }
@@ -1006,7 +1008,11 @@ impl Agent {
             .map(|stamps| stamps.clone())
             .unwrap_or_default();
         ToolContext {
-            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            cwd: self
+                .opts
+                .cwd
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
             model: self.llm.model(),
             plan_mode: self.opts.plan_mode,
             depth: self.opts.depth,

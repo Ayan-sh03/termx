@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
@@ -50,6 +50,16 @@ impl ApiFlavor {
             Self::Chat => "glm-4.6",
         }
     }
+}
+
+#[derive(Default)]
+struct TokenCounts {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_creation: u64,
+    total: Option<u64>,
+    seen: bool,
 }
 
 #[derive(Clone)]
@@ -134,13 +144,16 @@ impl LlmClient {
     }
 
     pub fn with_session_id(self, session_id: impl Into<String>) -> Self {
-        let id = session_id.into();
-        if !id.trim().is_empty()
+        self.update_session_id(&session_id.into());
+        self
+    }
+
+    fn update_session_id(&self, session_id: &str) {
+        if !session_id.trim().is_empty()
             && let Ok(mut guard) = self.session_id.write()
         {
-            *guard = id;
+            *guard = session_id.to_string();
         }
-        self
     }
 
     fn opencode_session_header(&self) -> String {
@@ -176,11 +189,12 @@ impl LlmClient {
     }
 
     fn endpoint(&self) -> String {
-        match self.api {
-            ApiFlavor::Chat => format!("{}/chat/completions", self.base_url),
-            ApiFlavor::Responses => format!("{}/responses", self.base_url),
-            ApiFlavor::Messages => format!("{}/messages", self.base_url),
-        }
+        let path = match self.api {
+            ApiFlavor::Chat => "chat/completions",
+            ApiFlavor::Responses => "responses",
+            ApiFlavor::Messages => "messages",
+        };
+        format!("{}/{}", self.base_url, path)
     }
 
     fn auth_request(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -201,6 +215,35 @@ impl LlmClient {
                 );
         }
         request
+    }
+
+    async fn send_json(&self, body: &Value) -> Result<reqwest::Response> {
+        let resp = self
+            .auth_request(self.http.post(self.endpoint()))
+            .json(body)
+            .send()
+            .await
+            .context("request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let retryable = status.as_u16() == 429 || status.is_server_error();
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "{}provider returned HTTP {}: {}",
+                if retryable { "retryable: " } else { "" },
+                status,
+                crate::ui::truncate(text.trim(), 600)
+            );
+        }
+        Ok(resp)
+    }
+
+    async fn send_json_value(&self, body: &Value) -> Result<Value> {
+        self.send_json(body)
+            .await?
+            .json()
+            .await
+            .context("failed to parse response")
     }
 
     pub fn usage_snapshot(&self) -> Usage {
@@ -227,6 +270,27 @@ impl LlmClient {
             usage.cache_creation_tokens += cache_creation;
             usage.last_prompt_tokens = last_prompt;
             usage.requests += 1;
+        }
+    }
+
+    fn finish_usage(&self, messages: &[Message], message: &Message, counts: &TokenCounts) {
+        if counts.seen {
+            let total = counts.total.unwrap_or_else(|| match self.api {
+                ApiFlavor::Messages => {
+                    counts.input + counts.cache_read + counts.cache_creation + counts.output
+                }
+                ApiFlavor::Chat | ApiFlavor::Responses => counts.input + counts.output,
+            });
+            self.record_usage(
+                counts.input,
+                counts.output,
+                total,
+                counts.cache_read,
+                counts.cache_creation,
+            );
+        } else {
+            let (prompt, completion) = estimate_fallback_usage(messages, message);
+            self.record_usage(prompt, completion, prompt + completion, 0, 0);
         }
     }
 
@@ -269,11 +333,9 @@ impl LlmClient {
         }
 
         let budget = self.resolved_thinking_budget();
-        let max_tokens = match budget {
-            Some(b) => self.max_output_tokens.max(b.saturating_add(1024)),
-            None => self.max_output_tokens,
-        };
-
+        let max_tokens = budget.map_or(self.max_output_tokens, |b| {
+            self.max_output_tokens.max(b.saturating_add(1024))
+        });
         let mut body = json!({
             "model": self.model_name(),
             "max_tokens": max_tokens,
@@ -283,21 +345,15 @@ impl LlmClient {
 
         if let Some(system_text) = system {
             body["system"] = if self.prompt_cache {
-                json!([{
-                    "type": "text",
-                    "text": system_text,
-                    "cache_control": {"type": "ephemeral"},
-                }])
+                json!([{"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}])
             } else {
                 json!(system_text)
             };
         }
-
         if let Some(tools) = tools {
             let mut tool_list = anthropic_tools(tools);
             if self.prompt_cache
-                && let Some(last) = tool_list.last_mut()
-                && let Some(obj) = last.as_object_mut()
+                && let Some(obj) = tool_list.last_mut().and_then(Value::as_object_mut)
             {
                 obj.insert("cache_control".to_string(), json!({"type": "ephemeral"}));
             }
@@ -305,16 +361,11 @@ impl LlmClient {
                 body["tools"] = Value::Array(tool_list);
             }
         }
-
         if let Some(b) = budget {
-            body["thinking"] = json!({
-                "type": "enabled",
-                "budget_tokens": b,
-            });
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": b});
         } else if let Some(temp) = self.temperature {
             body["temperature"] = json!(temp);
         }
-
         body
     }
 
@@ -352,221 +403,85 @@ impl LlmClient {
         tools: &Value,
         on_delta: DeltaHandler,
     ) -> Result<Message> {
-        let url = self.endpoint();
-        let body = self.build_chat_body(messages, Some(tools), true);
-
         let resp = self
-            .auth_request(self.http.post(&url))
-            .json(&body)
-            .send()
-            .await
-            .context("request failed")?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let retryable = status.as_u16() == 429 || status.is_server_error();
-            let text = resp.text().await.unwrap_or_default();
-            let marker = if retryable { "retryable: " } else { "" };
-            anyhow::bail!(
-                "{}provider returned HTTP {}: {}",
-                marker,
-                status,
-                crate::ui::truncate(text.trim(), 600)
-            );
-        }
-
-        let mut stream = resp.bytes_stream();
-        let mut buffer: Vec<u8> = Vec::new();
+            .send_json(&self.build_chat_body(messages, Some(tools), true))
+            .await?;
         let mut content = String::new();
         let mut reasoning = String::new();
-        let mut tool_calls: HashMap<usize, ToolCall> = HashMap::new();
-        let mut saw_usage = false;
-        let mut prompt_tokens = 0u64;
-        let mut completion_tokens = 0u64;
-        let mut total_tokens = 0u64;
-        let mut cache_read_tokens = 0u64;
+        let mut tool_calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
+        let mut usage = TokenCounts::default();
         let mut finished = false;
 
-        'outer: while let Some(chunk) = stream.next().await {
-            let bytes = chunk.context("stream read failed")?;
-            buffer.extend_from_slice(&bytes);
-
-            while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
-                let raw: Vec<u8> = buffer.drain(..=pos).collect();
-                let line = match std::str::from_utf8(&raw[..raw.len().saturating_sub(1)]) {
-                    Ok(line) => line.trim_end_matches('\r'),
-                    Err(_) => continue,
-                };
-                if line.is_empty() || line.starts_with(':') {
-                    continue;
-                }
-                let data = match line.strip_prefix("data:") {
-                    Some(d) => d.trim(),
-                    None => continue,
-                };
-                if data.is_empty() {
-                    continue;
-                }
-                if data == "[DONE]" {
-                    break 'outer;
-                }
-                let chunk: Value = match serde_json::from_str(data) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                if let Some(error) = chunk.get("error") {
-                    let message = error.to_string();
-                    let lower = message.to_lowercase();
-                    let retryable = lower.contains("rate")
-                        || lower.contains("overload")
-                        || lower.contains("temporarily")
-                        || lower.contains("timeout");
-                    anyhow::bail!(
-                        "{}provider stream error: {}",
-                        if retryable { "retryable: " } else { "" },
-                        crate::ui::truncate(&message, 600)
-                    );
-                }
-
-                if let Some(usage) = chunk.get("usage").and_then(|u| u.as_object()) {
-                    saw_usage = true;
-                    prompt_tokens = usage
-                        .get("prompt_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(prompt_tokens);
-                    completion_tokens = usage
-                        .get("completion_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(completion_tokens);
-                    total_tokens = usage
-                        .get("total_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(completion_tokens + prompt_tokens);
-                    cache_read_tokens = usage
-                        .get("prompt_tokens_details")
-                        .and_then(|d| d.get("cached_tokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(cache_read_tokens);
-                }
-
-                if finished {
-                    continue;
-                }
-                let Some(choice) = chunk
-                    .get("choices")
-                    .and_then(|c| c.as_array())
-                    .and_then(|c| c.first())
-                else {
-                    continue;
-                };
-                let delta = &choice["delta"];
-                if let Some(text) = delta
-                    .get("reasoning_content")
-                    .or_else(|| delta.get("reasoning"))
-                    .and_then(|v| v.as_str())
-                    && !text.is_empty()
-                {
-                    reasoning.push_str(text);
-                }
-                if let Some(text) = delta.get("content").and_then(|v| v.as_str())
-                    && !text.is_empty()
-                {
-                    content.push_str(text);
-                    on_delta(text);
-                }
-                if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                    for call in calls {
-                        let index =
-                            call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let entry = tool_calls.entry(index).or_insert_with(|| ToolCall {
-                            id: String::new(),
-                            call_type: "function".to_string(),
-                            function: FunctionCall {
-                                name: String::new(),
-                                arguments: String::new(),
-                            },
-                        });
-                        if let Some(id) = call.get("id").and_then(|v| v.as_str()) {
-                            entry.id = id.to_string();
-                        }
-                        if let Some(kind) = call.get("type").and_then(|v| v.as_str()) {
-                            entry.call_type = kind.to_string();
-                        }
-                        if let Some(name) = call.pointer("/function/name").and_then(|v| v.as_str())
-                            && !name.is_empty()
-                        {
-                            entry.function.name = name.to_string();
-                        }
-                        if let Some(args) =
-                            call.pointer("/function/arguments").and_then(|v| v.as_str())
-                        {
-                            entry.function.arguments.push_str(args);
-                        }
+        for_each_sse_event(resp, |chunk| {
+            if let Some(error) = chunk.get("error") {
+                return Err(stream_error("provider stream error", error));
+            }
+            if let Some(u) = chunk.get("usage") {
+                update_chat_usage(&mut usage, u);
+            }
+            if finished {
+                return Ok(false);
+            }
+            let Some(choice) = chunk
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first())
+            else {
+                return Ok(false);
+            };
+            let delta = &choice["delta"];
+            if let Some(text) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                reasoning.push_str(text);
+            }
+            if let Some(text) = non_empty_str(delta, "content") {
+                content.push_str(text);
+                on_delta(text);
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let idx = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let entry = tool_calls.entry(idx).or_insert_with(empty_tool_call);
+                    if let Some(id) = call.get("id").and_then(Value::as_str) {
+                        entry.id = id.to_string();
                     }
-                }
-
-                if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str())
-                    && (reason == "stop" || reason == "tool_calls")
-                {
-                    finished = true;
+                    if let Some(kind) = call.get("type").and_then(Value::as_str) {
+                        entry.call_type = kind.to_string();
+                    }
+                    if let Some(name) = call
+                        .pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry.function.name = name.to_string();
+                    }
+                    if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str)
+                    {
+                        entry.function.arguments.push_str(args);
+                    }
                 }
             }
-        }
+            if matches!(
+                choice.get("finish_reason").and_then(Value::as_str),
+                Some("stop" | "tool_calls")
+            ) {
+                finished = true;
+            }
+            Ok(false)
+        })
+        .await?;
 
-        if content.is_empty() && tool_calls.is_empty() && reasoning.is_empty() {
-            anyhow::bail!("provider returned an empty response (no content, no tool calls)");
-        }
-
-        let mut message = Message {
-            role: "assistant".to_string(),
-            content: if content.is_empty() {
-                None
-            } else {
-                Some(content)
-            },
-            reasoning: if reasoning.is_empty() {
-                None
-            } else {
-                Some(reasoning)
-            },
-            ..Default::default()
-        };
-        if !tool_calls.is_empty() {
-            let mut calls: Vec<(usize, ToolCall)> = tool_calls.into_iter().collect();
-            calls.sort_by_key(|(idx, _)| *idx);
-            let calls: Vec<ToolCall> = calls
-                .into_iter()
-                .map(|(_, mut call)| {
-                    if call.id.is_empty() {
-                        call.id = format!("call_{}", uuid::Uuid::new_v4());
-                    }
-                    call
-                })
-                .collect();
-            message.tool_calls = Some(calls);
-        }
-
-        if saw_usage {
-            self.record_usage(
-                prompt_tokens,
-                completion_tokens,
-                total_tokens,
-                cache_read_tokens,
-                0,
-            );
-        } else {
-            let prompt_chars: usize = messages
-                .iter()
-                .map(|m| m.content.as_deref().map(str::len).unwrap_or(0))
-                .sum();
-            let completion_chars = message.content.as_deref().map(str::len).unwrap_or(0)
-                + message.reasoning.as_deref().map(str::len).unwrap_or(0);
-            let approx = |n: usize| (n as u64) / 4;
-            let prompt = approx(prompt_chars);
-            let completion = approx(completion_chars);
-            self.record_usage(prompt, completion, prompt + completion, 0, 0);
-        }
-
+        let message = build_message(
+            content,
+            reasoning,
+            String::new(),
+            tool_calls.into_values().collect(),
+        )?;
+        self.finish_usage(messages, &message, &usage);
         Ok(message)
     }
 
@@ -575,45 +490,19 @@ impl LlmClient {
         messages: &[Message],
         tools: Option<&Value>,
     ) -> Result<Message> {
-        let url = self.endpoint();
-        let body = self.build_chat_body(messages, tools, false);
-
-        let resp = self
-            .auth_request(self.http.post(&url))
-            .json(&body)
-            .send()
-            .await
-            .context("request failed")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let retryable = status.as_u16() == 429 || status.is_server_error();
-            let text = resp.text().await.unwrap_or_default();
-            let marker = if retryable { "retryable: " } else { "" };
-            anyhow::bail!(
-                "{}provider returned HTTP {}: {}",
-                marker,
-                status,
-                crate::ui::truncate(text.trim(), 600)
-            );
-        }
-
-        let value: Value = resp.json().await.context("failed to parse response")?;
-        if let Some(usage) = value.get("usage") {
-            let prompt = usage
-                .get("prompt_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let completion = usage
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let total = usage
+        let value = self
+            .send_json_value(&self.build_chat_body(messages, tools, false))
+            .await?;
+        if let Some(u) = value.get("usage") {
+            let prompt = json_u64(u, "prompt_tokens");
+            let completion = json_u64(u, "completion_tokens");
+            let total = u
                 .get("total_tokens")
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
                 .unwrap_or(prompt + completion);
-            let cache_read = usage
+            let cache_read = u
                 .pointer("/prompt_tokens_details/cached_tokens")
-                .and_then(|v| v.as_u64())
+                .and_then(Value::as_u64)
                 .unwrap_or(0);
             self.record_usage(prompt, completion, total, cache_read, 0);
         } else {
@@ -622,69 +511,65 @@ impl LlmClient {
 
         let choice = value
             .get("choices")
-            .and_then(|c| c.as_array())
+            .and_then(Value::as_array)
             .and_then(|c| c.first())
             .ok_or_else(|| anyhow::anyhow!("provider response had no choices"))?;
         let message = &choice["message"];
         let content = match message.get("content") {
             Some(Value::String(text)) => Some(text.clone()),
             Some(Value::Array(parts)) => {
-                let text = parts
+                let text: String = parts
                     .iter()
-                    .filter_map(|part| {
-                        part.get("text")
-                            .and_then(|v| v.as_str())
-                            .or_else(|| part.as_str())
-                    })
-                    .collect::<Vec<_>>()
-                    .join("");
-                if text.is_empty() { None } else { Some(text) }
+                    .filter_map(|p| p.get("text").and_then(Value::as_str).or_else(|| p.as_str()))
+                    .collect();
+                non_empty(text)
             }
             _ => None,
         };
         let reasoning = message
             .get("reasoning_content")
             .or_else(|| message.get("reasoning"))
-            .and_then(|v| v.as_str())
-            .filter(|text| !text.is_empty())
-            .map(|text| text.to_string());
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let tool_calls = message
             .get("tool_calls")
-            .and_then(|v| v.as_array())
+            .and_then(Value::as_array)
             .map(|calls| {
                 calls
                     .iter()
                     .map(|call| ToolCall {
                         id: call
                             .get("id")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
                             .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4())),
                         call_type: call
                             .get("type")
-                            .and_then(|v| v.as_str())
+                            .and_then(Value::as_str)
                             .unwrap_or("function")
                             .to_string(),
                         function: FunctionCall {
                             name: call
                                 .pointer("/function/name")
-                                .and_then(|v| v.as_str())
+                                .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
                             arguments: call
                                 .pointer("/function/arguments")
-                                .and_then(|v| v.as_str())
+                                .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string(),
                         },
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             })
-            .filter(|calls: &Vec<ToolCall>| !calls.is_empty());
+            .filter(|calls| !calls.is_empty());
+
         Ok(Message {
             role: message
                 .get("role")
-                .and_then(|v| v.as_str())
+                .and_then(Value::as_str)
                 .unwrap_or("assistant")
                 .to_string(),
             content,
@@ -692,6 +577,318 @@ impl LlmClient {
             reasoning,
             ..Default::default()
         })
+    }
+
+    async fn messages_stream(
+        &self,
+        messages: &[Message],
+        tools: &Value,
+        on_delta: DeltaHandler,
+    ) -> Result<Message> {
+        let resp = self
+            .send_json(&self.build_anthropic_body(messages, Some(tools), true))
+            .await?;
+        let mut parts = AnthropicParts::default();
+        let mut usage = TokenCounts::default();
+
+        for_each_sse_event(resp, |event| {
+            match json_str(&event, "type") {
+                "error" => return Err(stream_error("provider stream error", &event)),
+                "message_start" => {
+                    if let Some(u) = event.pointer("/message/usage") {
+                        update_anthropic_usage(&mut usage, u, true);
+                    }
+                }
+                "content_block_start" => {
+                    let index = json_u64(&event, "index");
+                    let block = &event["content_block"];
+                    match json_str(block, "type") {
+                        "text" => {
+                            if let Some(text) = non_empty_str(block, "text") {
+                                parts.content.push_str(text);
+                                on_delta(text);
+                            }
+                        }
+                        "thinking" => {
+                            append_non_empty(&mut parts.reasoning, block, "thinking");
+                            append_non_empty(&mut parts.reasoning_signature, block, "signature");
+                        }
+                        "tool_use" => {
+                            parts.calls.insert(
+                                index,
+                                ToolCall {
+                                    id: json_str(block, "id").to_string(),
+                                    call_type: "function".to_string(),
+                                    function: FunctionCall {
+                                        name: json_str(block, "name").to_string(),
+                                        arguments: String::new(),
+                                    },
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_delta" => {
+                    apply_anthropic_delta(
+                        &mut parts,
+                        json_u64(&event, "index"),
+                        &event["delta"],
+                        &on_delta,
+                    );
+                }
+                "message_delta" => {
+                    if let Some(u) = event.get("usage") {
+                        update_anthropic_usage(&mut usage, u, false);
+                    }
+                }
+                "message_stop" => return Ok(true),
+                _ => {}
+            }
+            Ok(false)
+        })
+        .await?;
+
+        let message = build_message(
+            parts.content,
+            parts.reasoning,
+            parts.reasoning_signature,
+            parts.calls.into_values().collect(),
+        )?;
+        self.finish_usage(messages, &message, &usage);
+        Ok(message)
+    }
+
+    async fn messages_non_stream(
+        &self,
+        messages: &[Message],
+        tools: Option<&Value>,
+    ) -> Result<Message> {
+        let value = self
+            .send_json_value(&self.build_anthropic_body(messages, tools, false))
+            .await?;
+        if let Some(error) = value.get("error") {
+            return Err(stream_error("provider error", error));
+        }
+
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut reasoning_signature = String::new();
+        let mut calls = Vec::new();
+        for block in value
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            match json_str(block, "type") {
+                "text" => content.push_str(json_str(block, "text")),
+                "thinking" => {
+                    reasoning.push_str(json_str(block, "thinking"));
+                    reasoning_signature.push_str(json_str(block, "signature"));
+                }
+                "tool_use" => calls.push(ToolCall {
+                    id: json_str(block, "id").to_string(),
+                    call_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: json_str(block, "name").to_string(),
+                        arguments: block
+                            .get("input")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}))
+                            .to_string(),
+                    },
+                }),
+                _ => {}
+            }
+        }
+
+        let message = build_message(content, reasoning, reasoning_signature, calls)?;
+        let mut usage = TokenCounts::default();
+        if let Some(u) = value.get("usage") {
+            update_anthropic_usage(&mut usage, u, true);
+            update_anthropic_usage(&mut usage, u, false);
+            usage.seen = usage.input > 0
+                || usage.output > 0
+                || usage.cache_read > 0
+                || usage.cache_creation > 0;
+        }
+        self.finish_usage(messages, &message, &usage);
+        Ok(message)
+    }
+
+    async fn responses_stream(
+        &self,
+        messages: &[Message],
+        tools: &Value,
+        on_delta: DeltaHandler,
+    ) -> Result<Message> {
+        let resp = self
+            .send_json(&self.build_responses_body(messages, Some(tools), true))
+            .await?;
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut calls: BTreeMap<String, ToolCall> = BTreeMap::new();
+        let mut keys = Vec::new();
+        let mut usage = TokenCounts::default();
+
+        for_each_sse_event(resp, |event| {
+            match json_str(&event, "type") {
+                "response.output_text.delta" => {
+                    if let Some(text) = non_empty_str(&event, "delta") {
+                        content.push_str(text);
+                        on_delta(text);
+                    }
+                }
+                "response.reasoning_summary_text.delta" => {
+                    append_non_empty(&mut reasoning, &event, "delta");
+                }
+                "response.output_item.added" => {
+                    if let Some(item) = event.get("item")
+                        && json_str(item, "type") == "function_call"
+                    {
+                        upsert_response_call(&mut calls, &mut keys, item);
+                    }
+                }
+                "response.function_call_arguments.delta" => {
+                    if let Some(delta) = event.get("delta").and_then(Value::as_str)
+                        && let Some(call) = calls.get_mut(&response_event_key(&event))
+                    {
+                        call.function.arguments.push_str(delta);
+                    }
+                }
+                "response.function_call_arguments.done" => {
+                    if let Some(args) = event.get("arguments").and_then(Value::as_str)
+                        && let Some(call) = calls.get_mut(&response_event_key(&event))
+                    {
+                        call.function.arguments = args.to_string();
+                    }
+                }
+                "response.output_item.done" => {
+                    if let Some(item) = event.get("item") {
+                        match json_str(item, "type") {
+                            "function_call" => {
+                                let key = response_item_key(item);
+                                let call = calls.entry(key.clone()).or_insert_with(empty_tool_call);
+                                if let Some(id) = item
+                                    .get("call_id")
+                                    .or_else(|| item.get("id"))
+                                    .and_then(Value::as_str)
+                                {
+                                    call.id = id.to_string();
+                                }
+                                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                                    call.function.name = name.to_string();
+                                }
+                                if let Some(args) = item.get("arguments").and_then(Value::as_str) {
+                                    call.function.arguments = args.to_string();
+                                }
+                                if !keys.contains(&key) {
+                                    keys.push(key);
+                                }
+                            }
+                            "reasoning" if reasoning.is_empty() => {
+                                extract_reasoning_summary(item, &mut reasoning);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "response.completed" => {
+                    if let Some(response) = event.get("response") {
+                        if let Some(u) = response.get("usage") {
+                            update_responses_usage(&mut usage, u);
+                        }
+                        if content.is_empty() && calls.is_empty() {
+                            consume_responses_output(
+                                response.get("output"),
+                                &mut content,
+                                &mut reasoning,
+                                &mut calls,
+                                &mut keys,
+                                &on_delta,
+                            );
+                        } else if reasoning.is_empty()
+                            && let Some(items) = response.get("output").and_then(Value::as_array)
+                        {
+                            for item in items {
+                                if json_str(item, "type") == "reasoning" {
+                                    extract_reasoning_summary(item, &mut reasoning);
+                                }
+                            }
+                        }
+                    }
+                }
+                "error" | "response.failed" => {
+                    return Err(stream_error("provider stream error", &event));
+                }
+                _ => {}
+            }
+            Ok(false)
+        })
+        .await?;
+
+        let message = build_message(
+            content,
+            reasoning,
+            String::new(),
+            ordered_calls(keys, calls),
+        )?;
+        if let Some(total) = usage.total.take()
+            && total > 0
+        {
+            usage.output = total.saturating_sub(usage.input);
+        }
+        self.finish_usage(messages, &message, &usage);
+        Ok(message)
+    }
+
+    async fn responses_non_stream(
+        &self,
+        messages: &[Message],
+        tools: Option<&Value>,
+    ) -> Result<Message> {
+        let value = self
+            .send_json_value(&self.build_responses_body(messages, tools, false))
+            .await?;
+        if let Some(error) = value.get("error") {
+            return Err(stream_error("provider error", error));
+        }
+
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut calls = BTreeMap::new();
+        let mut keys = Vec::new();
+        let noop: DeltaHandler = Arc::new(|_: &str| {});
+        consume_responses_output(
+            value.get("output"),
+            &mut content,
+            &mut reasoning,
+            &mut calls,
+            &mut keys,
+            &noop,
+        );
+        if content.is_empty()
+            && calls.is_empty()
+            && let Some(text) = value.get("output_text").and_then(Value::as_str)
+        {
+            content.push_str(text);
+        }
+
+        let message = build_message(
+            content,
+            reasoning,
+            String::new(),
+            ordered_calls(keys, calls),
+        )?;
+        let mut usage = TokenCounts::default();
+        if let Some(u) = value.get("usage") {
+            update_responses_usage(&mut usage, u);
+            usage.total = None;
+            usage.seen = usage.input > 0 || usage.output > 0 || usage.cache_read > 0;
+        }
+        self.finish_usage(messages, &message, &usage);
+        Ok(message)
     }
 
     async fn request_stream(
@@ -719,807 +916,27 @@ impl LlmClient {
         }
     }
 
-    async fn messages_stream(
-        &self,
-        messages: &[Message],
-        tools: &Value,
-        on_delta: DeltaHandler,
-    ) -> Result<Message> {
-        let body = self.build_anthropic_body(messages, Some(tools), true);
-
-        let resp = self
-            .auth_request(self.http.post(self.endpoint()))
-            .json(&body)
-            .send()
-            .await
-            .context("request failed")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let retryable = status.as_u16() == 429 || status.is_server_error();
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "{}provider returned HTTP {}: {}",
-                if retryable { "retryable: " } else { "" },
-                status,
-                crate::ui::truncate(text.trim(), 600)
-            );
-        }
-
-        let mut stream = resp.bytes_stream();
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut content = String::new();
-        let mut reasoning = String::new();
-        let mut reasoning_signature = String::new();
-        let mut calls: std::collections::BTreeMap<u64, ToolCall> =
-            std::collections::BTreeMap::new();
-        let mut input_tokens = 0u64;
-        let mut output_tokens = 0u64;
-        let mut cache_read_tokens = 0u64;
-        let mut cache_creation_tokens = 0u64;
-        let mut saw_usage = false;
-
-        'outer: while let Some(chunk) = stream.next().await {
-            let bytes = chunk.context("stream read failed")?;
-            buffer.extend_from_slice(&bytes);
-            while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
-                let raw: Vec<u8> = buffer.drain(..=pos).collect();
-                let line = match std::str::from_utf8(&raw[..raw.len().saturating_sub(1)]) {
-                    Ok(line) => line.trim_end_matches('\r'),
-                    Err(_) => continue,
-                };
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data.is_empty() {
-                    continue;
-                }
-                if data == "[DONE]" {
-                    break 'outer;
-                }
-                let event: Value = match serde_json::from_str(data) {
-                    Ok(value) => value,
-                    Err(_) => continue,
-                };
-                match event.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                    "error" => {
-                        anyhow::bail!(
-                            "provider stream error: {}",
-                            crate::ui::truncate(&event.to_string(), 600)
-                        );
-                    }
-                    "message_start" => {
-                        if let Some(usage) = event.pointer("/message/usage") {
-                            input_tokens = usage
-                                .get("input_tokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(input_tokens);
-                            cache_read_tokens = usage
-                                .get("cache_read_input_tokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(cache_read_tokens);
-                            cache_creation_tokens = usage
-                                .get("cache_creation_input_tokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(cache_creation_tokens);
-                            saw_usage = true;
-                        }
-                    }
-                    "content_block_start" => {
-                        let index = event.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let block = &event["content_block"];
-                        match block.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                            "text" => {
-                                if let Some(text) = block.get("text").and_then(|v| v.as_str())
-                                    && !text.is_empty()
-                                {
-                                    content.push_str(text);
-                                    on_delta(text);
-                                }
-                            }
-                            "thinking" => {
-                                if let Some(text) = block.get("thinking").and_then(|v| v.as_str())
-                                    && !text.is_empty()
-                                {
-                                    reasoning.push_str(text);
-                                }
-                                if let Some(sig) = block.get("signature").and_then(|v| v.as_str())
-                                    && !sig.is_empty()
-                                {
-                                    reasoning_signature.push_str(sig);
-                                }
-                            }
-                            "tool_use" => {
-                                let call = ToolCall {
-                                    id: block
-                                        .get("id")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    call_type: "function".to_string(),
-                                    function: FunctionCall {
-                                        name: block
-                                            .get("name")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                        arguments: String::new(),
-                                    },
-                                };
-                                calls.insert(index, call);
-                            }
-                            _ => {}
-                        }
-                    }
-                    "content_block_delta" => {
-                        let index = event.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let delta = &event["delta"];
-                        match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                            "thinking_delta" => {
-                                if let Some(text) = delta.get("thinking").and_then(|v| v.as_str())
-                                    && !text.is_empty()
-                                {
-                                    reasoning.push_str(text);
-                                }
-                            }
-                            "signature_delta" => {
-                                if let Some(sig) = delta.get("signature").and_then(|v| v.as_str())
-                                    && !sig.is_empty()
-                                {
-                                    reasoning_signature.push_str(sig);
-                                }
-                            }
-                            "text_delta" => {
-                                if let Some(text) = delta.get("text").and_then(|v| v.as_str())
-                                    && !text.is_empty()
-                                {
-                                    content.push_str(text);
-                                    on_delta(text);
-                                }
-                            }
-                            "input_json_delta" => {
-                                if let Some(json) =
-                                    delta.get("partial_json").and_then(|v| v.as_str())
-                                    && let Some(call) = calls.get_mut(&index)
-                                {
-                                    call.function.arguments.push_str(json);
-                                }
-                            }
-                            _ => {
-                                if let Some(text) = delta.get("text").and_then(|v| v.as_str())
-                                    && !text.is_empty()
-                                {
-                                    content.push_str(text);
-                                    on_delta(text);
-                                } else if let Some(json) =
-                                    delta.get("partial_json").and_then(|v| v.as_str())
-                                    && let Some(call) = calls.get_mut(&index)
-                                {
-                                    call.function.arguments.push_str(json);
-                                } else if let Some(text) =
-                                    delta.get("thinking").and_then(|v| v.as_str())
-                                    && !text.is_empty()
-                                {
-                                    reasoning.push_str(text);
-                                } else if let Some(sig) =
-                                    delta.get("signature").and_then(|v| v.as_str())
-                                    && !sig.is_empty()
-                                {
-                                    reasoning_signature.push_str(sig);
-                                }
-                            }
-                        }
-                    }
-                    "message_delta" => {
-                        if let Some(usage) = event.get("usage") {
-                            output_tokens = usage
-                                .get("output_tokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(output_tokens);
-                            cache_read_tokens = usage
-                                .get("cache_read_input_tokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(cache_read_tokens);
-                            cache_creation_tokens = usage
-                                .get("cache_creation_input_tokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(cache_creation_tokens);
-                            saw_usage = true;
-                        }
-                    }
-                    "message_stop" => break 'outer,
-                    _ => {}
-                }
-            }
-        }
-
-        if content.is_empty() && calls.is_empty() && reasoning.is_empty() {
-            anyhow::bail!("provider returned an empty response (no content, no tool calls)");
-        }
-        self.finish_usage(
-            messages,
-            &content,
-            saw_usage,
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_creation_tokens,
-        );
-        let mut message = Message {
-            role: "assistant".to_string(),
-            content: if content.is_empty() {
-                None
-            } else {
-                Some(content)
-            },
-            reasoning: if reasoning.is_empty() {
-                None
-            } else {
-                Some(reasoning)
-            },
-            reasoning_signature: if reasoning_signature.is_empty() {
-                None
-            } else {
-                Some(reasoning_signature)
-            },
-            ..Default::default()
-        };
-        if !calls.is_empty() {
-            message.tool_calls = Some(finalize_calls(calls.into_values().collect()));
-        }
-        Ok(message)
-    }
-
-    async fn messages_non_stream(
-        &self,
-        messages: &[Message],
-        tools: Option<&Value>,
-    ) -> Result<Message> {
-        let body = self.build_anthropic_body(messages, tools, false);
-
-        let resp = self
-            .auth_request(self.http.post(self.endpoint()))
-            .json(&body)
-            .send()
-            .await
-            .context("request failed")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let retryable = status.as_u16() == 429 || status.is_server_error();
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "{}provider returned HTTP {}: {}",
-                if retryable { "retryable: " } else { "" },
-                status,
-                crate::ui::truncate(text.trim(), 600)
-            );
-        }
-        let value: Value = resp.json().await.context("failed to parse response")?;
-        if let Some(error) = value.get("error") {
-            anyhow::bail!(
-                "provider error: {}",
-                crate::ui::truncate(&error.to_string(), 600)
-            );
-        }
-        let mut content = String::new();
-        let mut reasoning = String::new();
-        let mut reasoning_signature = String::new();
-        let mut calls = Vec::new();
-        for block in value
-            .get("content")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-        {
-            match block.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                "text" => {
-                    if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-                        content.push_str(text);
-                    }
-                }
-                "thinking" => {
-                    if let Some(text) = block.get("thinking").and_then(|v| v.as_str()) {
-                        reasoning.push_str(text);
-                    }
-                    if let Some(sig) = block.get("signature").and_then(|v| v.as_str()) {
-                        reasoning_signature.push_str(sig);
-                    }
-                }
-                "tool_use" => {
-                    let arguments = block
-                        .get("input")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}))
-                        .to_string();
-                    calls.push(ToolCall {
-                        id: block
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        call_type: "function".to_string(),
-                        function: FunctionCall {
-                            name: block
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            arguments,
-                        },
-                    });
-                }
-                _ => {}
-            }
-        }
-        if content.is_empty() && calls.is_empty() && reasoning.is_empty() {
-            anyhow::bail!("provider returned an empty response (no content, no tool calls)");
-        }
-        let input = value
-            .pointer("/usage/input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let output = value
-            .pointer("/usage/output_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let cache_read = value
-            .pointer("/usage/cache_read_input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let cache_creation = value
-            .pointer("/usage/cache_creation_input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        self.finish_usage(
-            messages,
-            &content,
-            input > 0 || output > 0 || cache_read > 0 || cache_creation > 0,
-            input,
-            output,
-            cache_read,
-            cache_creation,
-        );
-        Ok(Message {
-            role: "assistant".to_string(),
-            content: if content.is_empty() {
-                None
-            } else {
-                Some(content)
-            },
-            tool_calls: if calls.is_empty() {
-                None
-            } else {
-                Some(finalize_calls(calls))
-            },
-            reasoning: if reasoning.is_empty() {
-                None
-            } else {
-                Some(reasoning)
-            },
-            reasoning_signature: if reasoning_signature.is_empty() {
-                None
-            } else {
-                Some(reasoning_signature)
-            },
-            ..Default::default()
-        })
-    }
-
-    async fn responses_stream(
-        &self,
-        messages: &[Message],
-        tools: &Value,
-        on_delta: DeltaHandler,
-    ) -> Result<Message> {
-        let body = self.build_responses_body(messages, Some(tools), true);
-
-        let resp = self
-            .auth_request(self.http.post(self.endpoint()))
-            .json(&body)
-            .send()
-            .await
-            .context("request failed")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let retryable = status.as_u16() == 429 || status.is_server_error();
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "{}provider returned HTTP {}: {}",
-                if retryable { "retryable: " } else { "" },
-                status,
-                crate::ui::truncate(text.trim(), 600)
-            );
-        }
-
-        let mut stream = resp.bytes_stream();
-        let mut buffer: Vec<u8> = Vec::new();
-        let mut content = String::new();
-        let mut reasoning = String::new();
-        let mut calls: std::collections::BTreeMap<String, ToolCall> =
-            std::collections::BTreeMap::new();
-        let mut keys: Vec<String> = Vec::new();
-        let mut input_tokens = 0u64;
-        let mut output_tokens = 0u64;
-        let mut total_tokens = 0u64;
-        let mut cache_read_tokens = 0u64;
-        let mut saw_usage = false;
-
-        'outer: while let Some(chunk) = stream.next().await {
-            let bytes = chunk.context("stream read failed")?;
-            buffer.extend_from_slice(&bytes);
-            while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
-                let raw: Vec<u8> = buffer.drain(..=pos).collect();
-                let line = match std::str::from_utf8(&raw[..raw.len().saturating_sub(1)]) {
-                    Ok(line) => line.trim_end_matches('\r'),
-                    Err(_) => continue,
-                };
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data.is_empty() {
-                    continue;
-                }
-                if data == "[DONE]" {
-                    break 'outer;
-                }
-                let event: Value = match serde_json::from_str(data) {
-                    Ok(value) => value,
-                    Err(_) => continue,
-                };
-                match event.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                    "response.output_text.delta" => {
-                        if let Some(text) = event.get("delta").and_then(|v| v.as_str())
-                            && !text.is_empty()
-                        {
-                            content.push_str(text);
-                            on_delta(text);
-                        }
-                    }
-                    "response.reasoning_summary_text.delta" => {
-                        if let Some(text) = event.get("delta").and_then(|v| v.as_str())
-                            && !text.is_empty()
-                        {
-                            reasoning.push_str(text);
-                        }
-                    }
-                    "response.output_item.added" => {
-                        if let Some(item) = event.get("item")
-                            && item.get("type").and_then(|v| v.as_str()) == Some("function_call")
-                        {
-                            let key = response_item_key(item);
-                            let call = ToolCall {
-                                id: item
-                                    .get("call_id")
-                                    .or_else(|| item.get("id"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                call_type: "function".to_string(),
-                                function: FunctionCall {
-                                    name: item
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    arguments: item
-                                        .get("arguments")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                },
-                            };
-                            if !calls.contains_key(&key) {
-                                keys.push(key.clone());
-                            }
-                            calls.insert(key, call);
-                        }
-                    }
-                    "response.function_call_arguments.delta" => {
-                        let key = response_event_key(&event);
-                        if let Some(delta) = event.get("delta").and_then(|v| v.as_str())
-                            && let Some(call) = calls.get_mut(&key)
-                        {
-                            call.function.arguments.push_str(delta);
-                        }
-                    }
-                    "response.function_call_arguments.done" => {
-                        let key = response_event_key(&event);
-                        if let Some(arguments) = event.get("arguments").and_then(|v| v.as_str())
-                            && let Some(call) = calls.get_mut(&key)
-                        {
-                            call.function.arguments = arguments.to_string();
-                        }
-                    }
-                    "response.output_item.done" => {
-                        if let Some(item) = event.get("item") {
-                            match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                                "function_call" => {
-                                    let key = response_item_key(item);
-                                    let call =
-                                        calls.entry(key.clone()).or_insert_with(|| ToolCall {
-                                            id: String::new(),
-                                            call_type: "function".to_string(),
-                                            function: FunctionCall {
-                                                name: String::new(),
-                                                arguments: String::new(),
-                                            },
-                                        });
-                                    if let Some(id) = item
-                                        .get("call_id")
-                                        .or_else(|| item.get("id"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        call.id = id.to_string();
-                                    }
-                                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                                        call.function.name = name.to_string();
-                                    }
-                                    if let Some(arguments) =
-                                        item.get("arguments").and_then(|v| v.as_str())
-                                    {
-                                        call.function.arguments = arguments.to_string();
-                                    }
-                                    if !keys.contains(&key) {
-                                        keys.push(key);
-                                    }
-                                }
-                                "reasoning" if reasoning.is_empty() => {
-                                    extract_reasoning_summary(item, &mut reasoning);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    "response.completed" => {
-                        if let Some(response) = event.get("response") {
-                            if let Some(usage) = response.get("usage") {
-                                input_tokens = usage
-                                    .get("input_tokens")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(input_tokens);
-                                output_tokens = usage
-                                    .get("output_tokens")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(output_tokens);
-                                total_tokens = usage
-                                    .get("total_tokens")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(output_tokens + input_tokens);
-                                cache_read_tokens = usage
-                                    .pointer("/input_tokens_details/cached_tokens")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(cache_read_tokens);
-                                saw_usage = true;
-                            }
-                            if content.is_empty() && calls.is_empty() {
-                                consume_responses_output(
-                                    response.get("output"),
-                                    &mut content,
-                                    &mut reasoning,
-                                    &mut calls,
-                                    &mut keys,
-                                    &on_delta,
-                                );
-                            } else if reasoning.is_empty()
-                                && let Some(items) =
-                                    response.get("output").and_then(|v| v.as_array())
-                            {
-                                for item in items {
-                                    if item.get("type").and_then(|v| v.as_str())
-                                        == Some("reasoning")
-                                    {
-                                        extract_reasoning_summary(item, &mut reasoning);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "error" | "response.failed" => {
-                        anyhow::bail!(
-                            "provider stream error: {}",
-                            crate::ui::truncate(&event.to_string(), 600)
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if content.is_empty() && calls.is_empty() && reasoning.is_empty() {
-            anyhow::bail!("provider returned an empty response (no content, no tool calls)");
-        }
-        self.finish_usage(
-            messages,
-            &content,
-            saw_usage,
-            input_tokens,
-            if total_tokens > 0 {
-                total_tokens.saturating_sub(input_tokens)
-            } else {
-                output_tokens
-            },
-            cache_read_tokens,
-            0,
-        );
-        let mut message = Message {
-            role: "assistant".to_string(),
-            content: if content.is_empty() {
-                None
-            } else {
-                Some(content)
-            },
-            reasoning: if reasoning.is_empty() {
-                None
-            } else {
-                Some(reasoning)
-            },
-            ..Default::default()
-        };
-        if !calls.is_empty() {
-            let ordered: Vec<ToolCall> = keys
-                .into_iter()
-                .filter_map(|key| calls.remove(&key))
-                .collect();
-            message.tool_calls = Some(finalize_calls(ordered));
-        }
-        Ok(message)
-    }
-
-    async fn responses_non_stream(
-        &self,
-        messages: &[Message],
-        tools: Option<&Value>,
-    ) -> Result<Message> {
-        let body = self.build_responses_body(messages, tools, false);
-
-        let resp = self
-            .auth_request(self.http.post(self.endpoint()))
-            .json(&body)
-            .send()
-            .await
-            .context("request failed")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let retryable = status.as_u16() == 429 || status.is_server_error();
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "{}provider returned HTTP {}: {}",
-                if retryable { "retryable: " } else { "" },
-                status,
-                crate::ui::truncate(text.trim(), 600)
-            );
-        }
-        let value: Value = resp.json().await.context("failed to parse response")?;
-        if let Some(error) = value.get("error") {
-            anyhow::bail!(
-                "provider error: {}",
-                crate::ui::truncate(&error.to_string(), 600)
-            );
-        }
-        let mut content = String::new();
-        let mut reasoning = String::new();
-        let mut calls = std::collections::BTreeMap::new();
-        let mut keys = Vec::new();
-        let noop: DeltaHandler = Arc::new(|_: &str| {});
-        consume_responses_output(
-            value.get("output"),
-            &mut content,
-            &mut reasoning,
-            &mut calls,
-            &mut keys,
-            &noop,
-        );
-        if content.is_empty()
-            && calls.is_empty()
-            && let Some(text) = value.get("output_text").and_then(|v| v.as_str())
-        {
-            content.push_str(text);
-        }
-        if content.is_empty() && calls.is_empty() && reasoning.is_empty() {
-            anyhow::bail!("provider returned an empty response (no content, no tool calls)");
-        }
-        let input = value
-            .pointer("/usage/input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let output = value
-            .pointer("/usage/output_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let cache_read = value
-            .pointer("/usage/input_tokens_details/cached_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        self.finish_usage(
-            messages,
-            &content,
-            input > 0 || output > 0 || cache_read > 0,
-            input,
-            output,
-            cache_read,
-            0,
-        );
-        let ordered: Vec<ToolCall> = keys
-            .into_iter()
-            .filter_map(|key| calls.remove(&key))
-            .collect();
-        Ok(Message {
-            role: "assistant".to_string(),
-            content: if content.is_empty() {
-                None
-            } else {
-                Some(content)
-            },
-            tool_calls: if ordered.is_empty() {
-                None
-            } else {
-                Some(finalize_calls(ordered))
-            },
-            reasoning: if reasoning.is_empty() {
-                None
-            } else {
-                Some(reasoning)
-            },
-            ..Default::default()
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn finish_usage(
-        &self,
-        messages: &[Message],
-        output: &str,
-        saw_usage: bool,
-        prompt_tokens: u64,
-        completion_tokens: u64,
-        cache_read_tokens: u64,
-        cache_creation_tokens: u64,
-    ) {
-        if saw_usage {
-            let total = match self.api {
-                ApiFlavor::Messages => {
-                    prompt_tokens + cache_read_tokens + cache_creation_tokens + completion_tokens
-                }
-                ApiFlavor::Chat | ApiFlavor::Responses => prompt_tokens + completion_tokens,
-            };
-            self.record_usage(
-                prompt_tokens,
-                completion_tokens,
-                total,
-                cache_read_tokens,
-                cache_creation_tokens,
-            );
-        } else {
-            let prompt_chars: usize = messages
-                .iter()
-                .map(|m| m.content.as_deref().map(str::len).unwrap_or(0))
-                .sum();
-            let prompt = (prompt_chars as u64) / 4;
-            let completion = (output.len() as u64) / 4;
-            self.record_usage(prompt, completion, prompt + completion, 0, 0);
-        }
-    }
-
-    async fn with_retries<F, Fut>(&self, mut op: F) -> Result<Message>
+    async fn with_retries<F, Fut>(&self, emitted: Option<&AtomicBool>, mut op: F) -> Result<Message>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<Message>>,
     {
         let attempts = self.max_retries + 1;
-        let mut last_error: Option<anyhow::Error> = None;
+        let mut last_error = None;
         for attempt in 0..attempts {
             match op().await {
                 Ok(message) => return Ok(message),
                 Err(err) => {
+                    if emitted.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return Err(err);
+                    }
                     let retryable = is_retryable(&err);
                     last_error = Some(err);
                     if !retryable || attempt + 1 >= attempts {
                         break;
                     }
                     let base = 500u64 * (1u64 << attempt.min(5));
-                    let jitter = jitter_ms();
-                    tokio::time::sleep(Duration::from_millis(base + jitter)).await;
+                    tokio::time::sleep(Duration::from_millis(base + jitter_ms())).await;
                 }
             }
         }
@@ -1544,38 +961,235 @@ impl LlmClient {
                 inner(text);
             })
         };
-        let attempts = self.max_retries + 1;
-        let mut last_error: Option<anyhow::Error> = None;
-        for attempt in 0..attempts {
-            match self.request_stream(messages, tools, wrapped.clone()).await {
-                Ok(message) => return Ok(message),
-                Err(err) => {
-                    if emitted.load(Ordering::Relaxed) {
-                        return Err(err);
-                    }
-                    let retryable = is_retryable(&err);
-                    last_error = Some(err);
-                    if !retryable || attempt + 1 >= attempts {
-                        break;
-                    }
-                    let base = 500u64 * (1u64 << attempt.min(5));
-                    tokio::time::sleep(Duration::from_millis(base + jitter_ms())).await;
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("request failed")))
+        self.with_retries(Some(&emitted), || {
+            self.request_stream(messages, tools, wrapped.clone())
+        })
+        .await
     }
 
     /// Non-streaming chat used for summaries and secondary agents.
     pub async fn chat_plain(&self, messages: &[Message]) -> Result<Message> {
-        self.with_retries(|| self.request_non_stream(messages, None))
+        self.with_retries(None, || self.request_non_stream(messages, None))
             .await
     }
 
     /// Non-streaming chat with tools, used by `--no-stream` and JSON modes.
     pub async fn chat_buffered(&self, messages: &[Message], tools: &Value) -> Result<Message> {
-        self.with_retries(|| self.request_non_stream(messages, Some(tools)))
+        self.with_retries(None, || self.request_non_stream(messages, Some(tools)))
             .await
+    }
+}
+
+async fn for_each_sse_event<F>(resp: reqwest::Response, mut on_event: F) -> Result<()>
+where
+    F: FnMut(Value) -> Result<bool>,
+{
+    let mut stream = resp.bytes_stream();
+    let mut buffer = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.context("stream read failed")?;
+        buffer.extend_from_slice(&bytes);
+        while let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = buffer.drain(..=pos).collect();
+            let Ok(line) = std::str::from_utf8(&raw[..raw.len().saturating_sub(1)]) else {
+                continue;
+            };
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            if data == "[DONE]" {
+                return Ok(());
+            }
+            let Ok(event) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if on_event(event)? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_str<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn json_u64(v: &Value, key: &str) -> u64 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn update_u64(dst: &mut u64, v: &Value, key: &str) {
+    if let Some(n) = v.get(key).and_then(Value::as_u64) {
+        *dst = n;
+    }
+}
+
+fn non_empty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn append_non_empty(dst: &mut String, v: &Value, key: &str) {
+    if let Some(text) = non_empty_str(v, key) {
+        dst.push_str(text);
+    }
+}
+
+fn non_empty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+fn empty_tool_call() -> ToolCall {
+    ToolCall {
+        id: String::new(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: String::new(),
+            arguments: String::new(),
+        },
+    }
+}
+
+fn build_message(
+    content: String,
+    reasoning: String,
+    reasoning_signature: String,
+    tool_calls: Vec<ToolCall>,
+) -> Result<Message> {
+    if content.is_empty() && tool_calls.is_empty() && reasoning.is_empty() {
+        anyhow::bail!("provider returned an empty response (no content, no tool calls)");
+    }
+    Ok(Message {
+        role: "assistant".to_string(),
+        content: non_empty(content),
+        tool_calls: (!tool_calls.is_empty()).then(|| finalize_calls(tool_calls)),
+        reasoning: non_empty(reasoning),
+        reasoning_signature: non_empty(reasoning_signature),
+        ..Default::default()
+    })
+}
+
+fn estimate_fallback_usage(messages: &[Message], message: &Message) -> (u64, u64) {
+    let prompt_chars: usize = messages
+        .iter()
+        .map(|m| m.content.as_deref().map_or(0, str::len))
+        .sum();
+    let completion_chars = message.content.as_deref().map_or(0, str::len)
+        + message.reasoning.as_deref().map_or(0, str::len);
+    ((prompt_chars as u64) / 4, (completion_chars as u64) / 4)
+}
+
+fn update_chat_usage(dst: &mut TokenCounts, usage: &Value) {
+    if !usage.is_object() {
+        return;
+    }
+    dst.seen = true;
+    update_u64(&mut dst.input, usage, "prompt_tokens");
+    update_u64(&mut dst.output, usage, "completion_tokens");
+    dst.total = Some(
+        usage
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(dst.output + dst.input),
+    );
+    if let Some(cached) = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+    {
+        dst.cache_read = cached;
+    }
+}
+
+fn update_anthropic_usage(dst: &mut TokenCounts, usage: &Value, include_input: bool) {
+    update_u64(
+        if include_input {
+            &mut dst.input
+        } else {
+            &mut dst.output
+        },
+        usage,
+        if include_input {
+            "input_tokens"
+        } else {
+            "output_tokens"
+        },
+    );
+    update_u64(&mut dst.cache_read, usage, "cache_read_input_tokens");
+    update_u64(
+        &mut dst.cache_creation,
+        usage,
+        "cache_creation_input_tokens",
+    );
+    dst.seen = true;
+}
+
+fn update_responses_usage(dst: &mut TokenCounts, usage: &Value) {
+    update_u64(&mut dst.input, usage, "input_tokens");
+    update_u64(&mut dst.output, usage, "output_tokens");
+    dst.total = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .or(dst.total);
+    if let Some(cached) = usage
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+    {
+        dst.cache_read = cached;
+    }
+    dst.seen = true;
+}
+
+#[derive(Default)]
+struct AnthropicParts {
+    content: String,
+    reasoning: String,
+    reasoning_signature: String,
+    calls: BTreeMap<u64, ToolCall>,
+}
+
+fn apply_anthropic_delta(
+    parts: &mut AnthropicParts,
+    index: u64,
+    delta: &Value,
+    on_delta: &DeltaHandler,
+) {
+    match json_str(delta, "type") {
+        "thinking_delta" => append_non_empty(&mut parts.reasoning, delta, "thinking"),
+        "signature_delta" => append_non_empty(&mut parts.reasoning_signature, delta, "signature"),
+        "text_delta" => {
+            if let Some(text) = non_empty_str(delta, "text") {
+                parts.content.push_str(text);
+                on_delta(text);
+            }
+        }
+        "input_json_delta" => {
+            if let Some(json) = delta.get("partial_json").and_then(Value::as_str)
+                && let Some(call) = parts.calls.get_mut(&index)
+            {
+                call.function.arguments.push_str(json);
+            }
+        }
+        _ => {
+            if let Some(text) = non_empty_str(delta, "text") {
+                parts.content.push_str(text);
+                on_delta(text);
+            } else if let Some(json) = delta.get("partial_json").and_then(Value::as_str)
+                && let Some(call) = parts.calls.get_mut(&index)
+            {
+                call.function.arguments.push_str(json);
+            } else if let Some(text) = non_empty_str(delta, "thinking") {
+                parts.reasoning.push_str(text);
+            } else if let Some(sig) = non_empty_str(delta, "signature") {
+                parts.reasoning_signature.push_str(sig);
+            }
+        }
     }
 }
 
@@ -1590,7 +1204,12 @@ fn tool_input(arguments: &str) -> Value {
     }
 }
 
-fn anthropic_tools(tools: &Value) -> Vec<Value> {
+fn convert_tools(tools: &Value, responses_format: bool) -> Vec<Value> {
+    let schema_key = if responses_format {
+        "parameters"
+    } else {
+        "input_schema"
+    };
     tools
         .as_array()
         .into_iter()
@@ -1598,19 +1217,38 @@ fn anthropic_tools(tools: &Value) -> Vec<Value> {
         .filter_map(|tool| {
             let function = tool.get("function")?;
             let name = function.get("name")?.as_str()?;
-            Some(json!({
-                "name": name,
-                "description": function.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-                "input_schema": function.get("parameters").cloned()
+            let mut obj = serde_json::Map::new();
+            if responses_format {
+                obj.insert("type".to_string(), json!("function"));
+            }
+            obj.insert("name".to_string(), json!(name));
+            obj.insert(
+                "description".to_string(),
+                json!(json_str(function, "description")),
+            );
+            obj.insert(
+                schema_key.to_string(),
+                function
+                    .get("parameters")
+                    .cloned()
                     .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-            }))
+            );
+            Some(Value::Object(obj))
         })
         .collect()
 }
 
+fn anthropic_tools(tools: &Value) -> Vec<Value> {
+    convert_tools(tools, false)
+}
+
+fn responses_tools(tools: &Value) -> Vec<Value> {
+    convert_tools(tools, true)
+}
+
 fn push_anthropic(out: &mut Vec<Value>, role: &str, content: Value) {
     if let Some(last) = out.last_mut()
-        && last.get("role").and_then(|v| v.as_str()) == Some(role)
+        && last.get("role").and_then(Value::as_str) == Some(role)
     {
         let mut blocks = match last.get("content").cloned().unwrap_or(Value::Null) {
             Value::Array(blocks) => blocks,
@@ -1648,9 +1286,7 @@ fn chat_messages_json(messages: &[Message]) -> Vec<Value> {
                 for img in &msg.images {
                     parts.push(json!({
                         "type": "image_url",
-                        "image_url": {
-                            "url": format!("data:{};base64,{}", img.media_type, img.base64_data)
-                        }
+                        "image_url": {"url": format!("data:{};base64,{}", img.media_type, img.base64_data)}
                     }));
                 }
                 obj.insert("content".to_string(), Value::Array(parts));
@@ -1675,31 +1311,23 @@ fn chat_messages_json(messages: &[Message]) -> Vec<Value> {
 }
 
 fn apply_anthropic_message_cache_control(messages: &mut [Value]) {
-    let target = messages
+    let Some(blocks) = messages
         .iter_mut()
         .rev()
-        .find(|msg| msg.get("role").and_then(|v| v.as_str()) == Some("user"));
-    let Some(msg) = target else {
+        .find(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|msg| msg.get_mut("content").and_then(Value::as_array_mut))
+    else {
         return;
     };
-    let Some(blocks) = msg.get_mut("content").and_then(|v| v.as_array_mut()) else {
+    let Some(obj) = blocks
+        .iter_mut()
+        .rev()
+        .find(|block| json_str(block, "type") != "text" || !json_str(block, "text").is_empty())
+        .and_then(Value::as_object_mut)
+    else {
         return;
     };
-    let Some(last_block) = blocks.iter_mut().rev().find(|block| {
-        if block.get("type").and_then(|v| v.as_str()) == Some("text") {
-            block
-                .get("text")
-                .and_then(|v| v.as_str())
-                .is_some_and(|text| !text.is_empty())
-        } else {
-            true
-        }
-    }) else {
-        return;
-    };
-    if let Some(obj) = last_block.as_object_mut() {
-        obj.insert("cache_control".to_string(), json!({"type": "ephemeral"}));
-    }
+    obj.insert("cache_control".to_string(), json!({"type": "ephemeral"}));
 }
 
 fn anthropic_messages(messages: &[Message]) -> (Option<String>, Vec<Value>) {
@@ -1708,31 +1336,29 @@ fn anthropic_messages(messages: &[Message]) -> (Option<String>, Vec<Value>) {
     for message in messages {
         let text = message.content.as_deref().unwrap_or("");
         match message.role.as_str() {
-            "system" => {
-                if !text.trim().is_empty() {
-                    system.push(text.to_string());
-                }
+            "system" if !text.trim().is_empty() => system.push(text.to_string()),
+            "user" if message.images.is_empty() => {
+                push_anthropic(&mut out, "user", Value::String(text.to_string()));
             }
             "user" => {
-                if message.images.is_empty() {
-                    push_anthropic(&mut out, "user", Value::String(text.to_string()));
-                } else {
-                    let mut blocks = Vec::new();
-                    for img in &message.images {
-                        blocks.push(json!({
+                let mut blocks: Vec<Value> = message
+                    .images
+                    .iter()
+                    .map(|img| {
+                        json!({
                             "type": "image",
                             "source": {
                                 "type": "base64",
                                 "media_type": img.media_type,
                                 "data": img.base64_data,
                             }
-                        }));
-                    }
-                    if !text.is_empty() {
-                        blocks.push(json!({"type": "text", "text": text}));
-                    }
-                    push_anthropic(&mut out, "user", Value::Array(blocks));
+                        })
+                    })
+                    .collect();
+                if !text.is_empty() {
+                    blocks.push(json!({"type": "text", "text": text}));
                 }
+                push_anthropic(&mut out, "user", Value::Array(blocks));
             }
             "assistant" => {
                 let mut blocks = Vec::new();
@@ -1741,11 +1367,8 @@ fn anthropic_messages(messages: &[Message]) -> (Option<String>, Vec<Value>) {
                     && let Some(sig) = &message.reasoning_signature
                     && !sig.is_empty()
                 {
-                    blocks.push(json!({
-                        "type": "thinking",
-                        "thinking": thinking,
-                        "signature": sig,
-                    }));
+                    blocks
+                        .push(json!({"type": "thinking", "thinking": thinking, "signature": sig}));
                 }
                 if !text.is_empty() {
                     blocks.push(json!({"type": "text", "text": text}));
@@ -1787,33 +1410,7 @@ fn anthropic_messages(messages: &[Message]) -> (Option<String>, Vec<Value>) {
     if out.is_empty() {
         out.push(json!({"role": "user", "content": [{"type": "text", "text": ""}]}));
     }
-    (
-        if system.is_empty() {
-            None
-        } else {
-            Some(system.join("\n\n"))
-        },
-        out,
-    )
-}
-
-fn responses_tools(tools: &Value) -> Vec<Value> {
-    tools
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|tool| {
-            let function = tool.get("function")?;
-            let name = function.get("name")?.as_str()?;
-            Some(json!({
-                "type": "function",
-                "name": name,
-                "description": function.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-                "parameters": function.get("parameters").cloned()
-                    .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-            }))
-        })
-        .collect()
+    ((!system.is_empty()).then(|| system.join("\n\n")), out)
 }
 
 fn responses_input(messages: &[Message]) -> Vec<Value> {
@@ -1836,10 +1433,7 @@ fn responses_input(messages: &[Message]) -> Vec<Value> {
                         "image_url": format!("data:{};base64,{}", img.media_type, img.base64_data),
                     }));
                 }
-                input.push(json!({
-                    "role": "user",
-                    "content": parts,
-                }));
+                input.push(json!({"role": "user", "content": parts}));
             }
             "assistant" => {
                 if !text.is_empty() {
@@ -1872,10 +1466,7 @@ fn responses_input(messages: &[Message]) -> Vec<Value> {
         }
     }
     if input.is_empty() {
-        input.push(json!({
-            "role": "user",
-            "content": [{"type": "input_text", "text": ""}],
-        }));
+        input.push(json!({"role": "user", "content": [{"type": "input_text", "text": ""}]}));
     }
     input
 }
@@ -1883,7 +1474,7 @@ fn responses_input(messages: &[Message]) -> Vec<Value> {
 fn response_item_key(item: &Value) -> String {
     item.get("id")
         .or_else(|| item.get("call_id"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("")
         .to_string()
 }
@@ -1892,23 +1483,48 @@ fn response_event_key(event: &Value) -> String {
     event
         .get("item_id")
         .or_else(|| event.get("call_id"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("")
         .to_string()
+}
+
+fn upsert_response_call(
+    calls: &mut BTreeMap<String, ToolCall>,
+    keys: &mut Vec<String>,
+    item: &Value,
+) {
+    let key = response_item_key(item);
+    let call = ToolCall {
+        id: item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        call_type: "function".to_string(),
+        function: FunctionCall {
+            name: json_str(item, "name").to_string(),
+            arguments: json_str(item, "arguments").to_string(),
+        },
+    };
+    if !calls.contains_key(&key) {
+        keys.push(key.clone());
+    }
+    calls.insert(key, call);
+}
+
+fn ordered_calls(keys: Vec<String>, mut calls: BTreeMap<String, ToolCall>) -> Vec<ToolCall> {
+    keys.into_iter().filter_map(|k| calls.remove(&k)).collect()
 }
 
 fn extract_reasoning_summary(item: &Value, reasoning: &mut String) {
     for part in item
         .get("summary")
-        .and_then(|v| v.as_array())
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
-        if let Some(text) = part.get("text").and_then(|v| v.as_str())
-            && !text.is_empty()
-        {
-            reasoning.push_str(text);
-        }
+        append_non_empty(reasoning, part, "text");
     }
 }
 
@@ -1916,61 +1532,27 @@ fn consume_responses_output(
     output: Option<&Value>,
     content: &mut String,
     reasoning: &mut String,
-    calls: &mut std::collections::BTreeMap<String, ToolCall>,
+    calls: &mut BTreeMap<String, ToolCall>,
     keys: &mut Vec<String>,
     on_delta: &DeltaHandler,
 ) {
-    let Some(items) = output.and_then(|v| v.as_array()) else {
-        return;
-    };
-    for item in items {
-        match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-            "reasoning" => {
-                extract_reasoning_summary(item, reasoning);
-            }
+    for item in output.and_then(Value::as_array).into_iter().flatten() {
+        match json_str(item, "type") {
+            "reasoning" => extract_reasoning_summary(item, reasoning),
             "message" => {
                 for part in item
                     .get("content")
-                    .and_then(|v| v.as_array())
+                    .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                 {
-                    if let Some(text) = part.get("text").and_then(|v| v.as_str())
-                        && !text.is_empty()
-                    {
+                    if let Some(text) = non_empty_str(part, "text") {
                         content.push_str(text);
                         on_delta(text);
                     }
                 }
             }
-            "function_call" => {
-                let key = response_item_key(item);
-                let call = ToolCall {
-                    id: item
-                        .get("call_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    call_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: item
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        arguments: item
-                            .get("arguments")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                    },
-                };
-                if !calls.contains_key(&key) {
-                    keys.push(key.clone());
-                }
-                calls.insert(key, call);
-            }
+            "function_call" => upsert_response_call(calls, keys, item),
             _ => {}
         }
     }
@@ -1991,6 +1573,24 @@ fn finalize_calls(calls: Vec<ToolCall>) -> Vec<ToolCall> {
         .collect()
 }
 
+fn is_retryable_stream_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("rate")
+        || lower.contains("overload")
+        || lower.contains("temporarily")
+        || lower.contains("timeout")
+}
+
+fn stream_error(label: &str, err: &Value) -> anyhow::Error {
+    let text = err.to_string();
+    let marker = if is_retryable_stream_error(&text) {
+        "retryable: "
+    } else {
+        ""
+    };
+    anyhow::anyhow!("{}{}: {}", marker, label, crate::ui::truncate(&text, 600))
+}
+
 fn is_retryable(err: &anyhow::Error) -> bool {
     let text = format!("{:#}", err).to_lowercase();
     text.contains("retryable")
@@ -2002,7 +1602,6 @@ fn is_retryable(err: &anyhow::Error) -> bool {
 }
 
 fn jitter_ms() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_micros() as u64 % 250)
@@ -2043,11 +1642,7 @@ impl LlmClientTrait for LlmClient {
     }
 
     fn set_session_id(&self, session_id: &str) {
-        if !session_id.trim().is_empty()
-            && let Ok(mut current) = self.session_id.write()
-        {
-            *current = session_id.to_string();
-        }
+        self.update_session_id(session_id);
     }
 }
 

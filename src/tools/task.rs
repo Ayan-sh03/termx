@@ -84,6 +84,10 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         permission,
         Some(PermissionMode::ReadOnly | PermissionMode::Ask | PermissionMode::Deny)
     );
+    let effective_cwd = worktree
+        .as_ref()
+        .map(|wt| wt.path.clone())
+        .unwrap_or_else(|| ctx.cwd.clone());
     let options = AgentOptions {
         max_steps: ctx.max_steps.clamp(5, 30),
         permissions: ctx.permissions.subagent(allow_writes),
@@ -103,6 +107,7 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         hooks: Default::default(),
         role_llms: ctx.role_llms.clone(),
         stream_bash: false,
+        cwd: Some(effective_cwd.clone()),
     };
     let label = format!("{}:{}", kind, description);
     let child_sink: crate::agent::EventSink = match &ctx.sink {
@@ -164,10 +169,7 @@ pub async fn run(args: &Value, ctx: &ToolContext) -> ToolOutcome {
         }
     }
 
-    let cwd = worktree
-        .as_ref()
-        .map(|wt| wt.path.display().to_string())
-        .unwrap_or_else(|| ctx.cwd.display().to_string());
+    let cwd = effective_cwd.display().to_string();
     let session_model = custom
         .as_ref()
         .and_then(|agent| agent.model.as_deref())

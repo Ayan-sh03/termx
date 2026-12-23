@@ -277,112 +277,33 @@ impl Config {
             .profiles
             .get(profile_name)
             .ok_or_else(|| anyhow::anyhow!("unknown profile '{}'", profile_name))?;
-
-        let env_non_empty = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
-        let preset = profile
-            .provider
-            .as_deref()
-            .or(self.provider.as_deref())
-            .and_then(crate::providers::resolve_preset);
-
-        let api_hint = profile
-            .api
-            .as_deref()
-            .or(self.api.as_deref())
-            .filter(|v| !v.trim().is_empty());
-        let requested_api = match api_hint {
-            Some(value) => Some(crate::llm_client::ApiFlavor::parse(value).ok_or_else(|| {
-                anyhow::anyhow!("unknown API flavor '{}' (chat|responses|messages)", value)
-            })?),
-            None => None,
-        };
-
-        let configured_base = profile
-            .base_url
-            .as_deref()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| self.base_url.as_deref().filter(|v| !v.trim().is_empty()));
-
-        let api = requested_api
-            .or_else(|| preset.as_ref().map(|p| p.api))
-            .unwrap_or_else(|| {
-                let candidate_base = configured_base.map(str::to_string).or_else(|| {
-                    env_non_empty("OPENAI_BASE_URL").or_else(|| env_non_empty("ANTHROPIC_BASE_URL"))
-                });
-                if candidate_base.is_some_and(|u| u.to_lowercase().contains("anthropic")) {
-                    crate::llm_client::ApiFlavor::Messages
-                } else {
-                    crate::llm_client::ApiFlavor::Chat
-                }
-            });
-
-        let env_base = match api {
-            crate::llm_client::ApiFlavor::Messages => env_non_empty("ANTHROPIC_BASE_URL"),
-            crate::llm_client::ApiFlavor::Chat | crate::llm_client::ApiFlavor::Responses => {
-                env_non_empty("OPENAI_BASE_URL")
-            }
-        };
-        let preset_base = preset.as_ref().map(|p| {
-            if p.id == "opencode-go" {
-                crate::providers::opencode_go_base_url()
-            } else {
-                p.base_url.to_string()
-            }
-        });
-        let base_url = configured_base
-            .map(str::to_string)
-            .or(preset_base)
-            .or(env_base)
-            .unwrap_or_else(|| api.default_base_url().to_string());
-
-        let provider_key_env = match api {
-            crate::llm_client::ApiFlavor::Messages => "ANTHROPIC_API_KEY",
-            crate::llm_client::ApiFlavor::Chat | crate::llm_client::ApiFlavor::Responses => {
-                "OPENAI_API_KEY"
-            }
-        };
-        let api_key = profile
+        let profile_env_key = profile
             .api_key_env
             .as_deref()
-            .and_then(env_non_empty)
-            .or_else(|| profile.api_key.clone().filter(|v| !v.is_empty()))
-            .or_else(|| {
-                preset.as_ref().and_then(|p| {
-                    p.env_keys
-                        .iter()
-                        .find_map(|key| env_non_empty(key))
-                        .or_else(|| crate::providers::AuthStore::load().token(p.id))
-                        .or_else(|| {
-                            (self.auth_source.as_deref() == Some("opencode"))
-                                .then(|| crate::providers::read_opencode_cli_token(p.id))
-                                .flatten()
-                        })
-                })
-            })
-            .or_else(|| env_non_empty(provider_key_env))
-            .or_else(|| env_non_empty("TERMX_API_KEY"))
-            .or_else(|| self.api_key.clone())
-            .unwrap_or_default();
-
-        let model = if !profile.model.trim().is_empty() {
-            profile.model.clone()
-        } else {
-            self.model
-                .clone()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| preset.as_ref().map(|p| p.default_model.to_string()))
-                .unwrap_or_else(|| api.default_model().to_string())
-        };
-
+            .and_then(|name| env::var(name).ok())
+            .filter(|v| !v.is_empty());
+        let endpoint = crate::providers::resolve_endpoint(&crate::providers::EndpointSpec {
+            explicit_provider: profile.provider.as_deref().or(self.provider.as_deref()),
+            explicit_api: profile.api.as_deref().or(self.api.as_deref()),
+            explicit_base_url: profile.base_url.as_deref(),
+            explicit_api_key: profile_env_key.as_deref().or(profile.api_key.as_deref()),
+            explicit_model: Some(profile.model.as_str()),
+            config_base_url: self.base_url.as_deref(),
+            config_api_key: self.api_key.as_deref(),
+            config_model: self.model.as_deref(),
+            use_opencode_auth: self.auth_source.as_deref() == Some("opencode"),
+            allow_auto_select: false,
+        })?;
+        let model = endpoint.model.unwrap_or(endpoint.default_model);
         let client = crate::llm_client::LlmClient::with_options(
-            base_url,
-            api_key,
+            endpoint.base_url,
+            endpoint.api_key,
             model,
             self.request_timeout_secs.unwrap_or(120),
             self.max_retries.unwrap_or(3),
             profile.temperature.or(self.temperature),
         )?
-        .with_api(api)
+        .with_api(endpoint.api)
         .with_max_output_tokens(
             profile
                 .max_output_tokens
@@ -401,7 +322,6 @@ impl Config {
                 .or(self.thinking_budget_tokens),
         )
         .with_prompt_cache(profile.prompt_cache.unwrap_or_else(|| self.prompt_cache()));
-
         Ok(client)
     }
 }

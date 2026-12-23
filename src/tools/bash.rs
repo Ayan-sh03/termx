@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
@@ -16,17 +17,21 @@ pub type BashChunkHandler = Arc<dyn Fn(&str) + Send + Sync + 'static>;
 
 const DEFAULT_DENIED: &[&str] = &["sudo", "su", "mkfs", "dd", "shutdown", "reboot", "halt"];
 
-/// Start a shell command in the background, writing output to a log file.
-pub fn bash_background(command: &str, denied_extra: &[String]) -> Result<String, String> {
+/// Start a shell command in the background inside an optional working directory.
+pub fn bash_background_in_dir(
+    command: &str,
+    denied_extra: &[String],
+    cwd: Option<&Path>,
+) -> Result<String, String> {
     let command = command.trim();
     if command.is_empty() {
         return Err("empty command".to_string());
     }
     check_denied(command, denied_extra)?;
-    bash_background_to(command, &crate::session::home_dir().join("logs"))
+    bash_background_to(command, &crate::session::home_dir().join("logs"), cwd)
 }
 
-fn bash_background_to(command: &str, logs: &std::path::Path) -> Result<String, String> {
+fn bash_background_to(command: &str, logs: &Path, cwd: Option<&Path>) -> Result<String, String> {
     std::fs::create_dir_all(logs)
         .map_err(|e| format!("failed to create {}: {}", logs.display(), e))?;
     let log_path = logs.join(format!("bg-{}.log", uuid::Uuid::new_v4()));
@@ -35,12 +40,16 @@ fn bash_background_to(command: &str, logs: &std::path::Path) -> Result<String, S
     let stderr = log
         .try_clone()
         .map_err(|e| format!("failed to clone log handle: {}", e))?;
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
-        .stderr(Stdio::from(stderr))
+        .stderr(Stdio::from(stderr));
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn command: {}", e))?;
     let pid = child.id();
@@ -74,6 +83,18 @@ pub async fn bash_streaming(
     denied_extra: &[String],
     on_chunk: Option<BashChunkHandler>,
 ) -> Result<String, String> {
+    bash_streaming_in_dir(command, timeout_secs, denied_extra, None, on_chunk).await
+}
+
+/// Run a shell command with a hard timeout inside an optional working directory,
+/// optionally streaming UTF-8 output chunks live via `on_chunk`.
+pub async fn bash_streaming_in_dir(
+    command: &str,
+    timeout_secs: Option<u64>,
+    denied_extra: &[String],
+    cwd: Option<&Path>,
+    on_chunk: Option<BashChunkHandler>,
+) -> Result<String, String> {
     let command = command.trim();
     if command.is_empty() {
         return Err("empty command".to_string());
@@ -86,7 +107,7 @@ pub async fn bash_streaming(
         .clamp(1, MAX_TIMEOUT_SECS);
 
     if let Some(cb) = on_chunk {
-        return bash_piped_streaming(command, seconds, cb).await;
+        return bash_piped_streaming(command, seconds, cwd, cb).await;
     }
 
     let preferred = crate::session::home_dir().join("logs");
@@ -106,13 +127,17 @@ pub async fn bash_streaming(
     let err_file = std::fs::File::create(&err_path)
         .map_err(|e| format!("failed to create {}: {}", err_path.display(), e))?;
 
-    let mut child = Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file))
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn command: {}", e))?;
 
@@ -240,15 +265,20 @@ where
 async fn bash_piped_streaming(
     command: &str,
     seconds: u64,
+    cwd: Option<&Path>,
     on_chunk: BashChunkHandler,
 ) -> Result<String, String> {
-    let mut child = Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn command: {}", e))?;
 
@@ -403,7 +433,7 @@ mod tests {
     fn background_command_writes_log() {
         let dir = tempfile::TempDir::new().unwrap();
         let logs = dir.path().join("logs");
-        let out = bash_background_to("echo background-ok", &logs).unwrap();
+        let out = bash_background_to("echo background-ok", &logs, None).unwrap();
         assert!(out.contains("Started background"));
         std::thread::sleep(std::time::Duration::from_millis(300));
         let logs: Vec<_> = std::fs::read_dir(&logs).unwrap().flatten().collect();

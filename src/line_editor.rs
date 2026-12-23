@@ -95,10 +95,7 @@ impl LineEditor {
             return;
         }
         self.history.push(line.to_string());
-        if self.history.len() > MAX_HISTORY {
-            let overflow = self.history.len() - MAX_HISTORY;
-            self.history.drain(0..overflow);
-        }
+        trim_history(&mut self.history);
         if let Some(path) = &self.history_path {
             let _ = append_history_entry(path, line);
         }
@@ -200,11 +197,7 @@ impl LineEditor {
                         return Ok(outcome);
                     }
                 }
-                Key::Esc => {
-                    if active_menu.is_some() {
-                        menu_state.dismissed = true;
-                    }
-                }
+                Key::Esc if active_menu.is_some() => menu_state.dismissed = true,
                 Key::Backspace => {
                     buf.backspace();
                     menu_state.dismissed = false;
@@ -223,15 +216,14 @@ impl LineEditor {
                     menu_state.dismissed = false;
                 }
                 Key::CtrlC => {
-                    if !buf.is_empty() {
-                        buf.replace("");
-                        menu_state.dismissed = false;
-                        menu_state.selected = 0;
-                    } else {
+                    if buf.is_empty() {
                         render_buffer(&mut stdout, prompt, &buf, None, &mut state)?;
                         write_crlf(&mut stdout)?;
                         return Ok(ReadOutcome::Interrupted);
                     }
+                    buf.replace("");
+                    menu_state.dismissed = false;
+                    menu_state.selected = 0;
                 }
                 Key::CtrlZ => {
                     render_buffer(&mut stdout, prompt, &buf, None, &mut state)?;
@@ -248,12 +240,8 @@ impl LineEditor {
                 Key::Right => {
                     buf.move_right();
                 }
-                Key::WordLeft => {
-                    buf.move_word_left();
-                }
-                Key::WordRight => {
-                    buf.move_word_right();
-                }
+                Key::WordLeft => buf.move_word_left(),
+                Key::WordRight => buf.move_word_right(),
                 Key::DeleteNextWord => {
                     buf.delete_next_word();
                     menu_state.dismissed = false;
@@ -262,33 +250,21 @@ impl LineEditor {
                     buf.transpose_chars();
                     menu_state.dismissed = false;
                 }
-                Key::Home => {
-                    buf.move_line_home();
+                Key::Home => buf.move_line_home(),
+                Key::End => buf.move_line_end(),
+                Key::Up | Key::ShiftTab if active_menu.is_some() => {
+                    let total = active_menu.as_ref().map_or(1, |v| v.items.len());
+                    menu_state.selected = (menu_state.selected + total - 1) % total;
                 }
-                Key::End => {
-                    buf.move_line_end();
+                Key::Up if !buf.move_up_line() && self.history_prev(&mut buf) => {
+                    menu_state.dismissed = true;
                 }
-                Key::Up => {
-                    if let Some(view) = active_menu.as_ref() {
-                        let total = view.items.len();
-                        menu_state.selected = (menu_state.selected + total - 1) % total;
-                    } else if !buf.move_up_line() && self.history_prev(&mut buf) {
-                        menu_state.dismissed = true;
-                    }
+                Key::Down if active_menu.is_some() => {
+                    let total = active_menu.as_ref().map_or(1, |v| v.items.len());
+                    menu_state.selected = (menu_state.selected + 1) % total;
                 }
-                Key::Down => {
-                    if let Some(view) = active_menu.as_ref() {
-                        let total = view.items.len();
-                        menu_state.selected = (menu_state.selected + 1) % total;
-                    } else if !buf.move_down_line() && self.history_next(&mut buf) {
-                        menu_state.dismissed = true;
-                    }
-                }
-                Key::ShiftTab => {
-                    if let Some(view) = active_menu.as_ref() {
-                        let total = view.items.len();
-                        menu_state.selected = (menu_state.selected + total - 1) % total;
-                    }
+                Key::Down if !buf.move_down_line() && self.history_next(&mut buf) => {
+                    menu_state.dismissed = true;
                 }
                 Key::CtrlU => {
                     buf.clear_to_start();
@@ -306,10 +282,8 @@ impl LineEditor {
                     stdout.write_all(b"\x1b[2J\x1b[H")?;
                     state = RenderState::default();
                 }
-                Key::Tab => {
-                    self.handle_tab_key(&mut buf, active_menu.as_ref(), &mut menu_state);
-                }
-                Key::Unknown => {}
+                Key::Tab => self.handle_tab_key(&mut buf, active_menu.as_ref(), &mut menu_state),
+                _ => {}
             }
 
             active_menu = self.compute_menu(&buf, &mut menu_state);
@@ -335,24 +309,13 @@ impl LineEditor {
                     {
                         buf.replace_char_range(view.token_start, view.token_end, &item.value);
                     }
-                    buf.move_end();
-                    render_buffer(stdout, prompt, buf, None, state)?;
-                    write_crlf(stdout)?;
-                    return Ok(Some(ReadOutcome::Line(buf.expand_text())));
                 }
                 MenuKind::Path => {
-                    if let Some(item) = view.items.get(view.selected) {
-                        if item.value.ends_with('/') {
-                            accept_menu_item(buf, view);
-                            menu_state.dismissed = false;
-                            menu_state.selected = 0;
-                            return Ok(None);
-                        }
-                        if item.value != view.token {
-                            accept_menu_item(buf, view);
-                            menu_state.dismissed = true;
-                            return Ok(None);
-                        }
+                    if let Some(item) = view.items.get(view.selected)
+                        && (item.value.ends_with('/') || item.value != view.token)
+                    {
+                        accept_menu_into_state(buf, view, menu_state);
+                        return Ok(None);
                     }
                 }
             }
@@ -587,13 +550,21 @@ impl EditBuffer {
         out
     }
 
+    fn chars(&self) -> Vec<char> {
+        self.text.chars().collect()
+    }
+
+    fn drain_chars(&mut self, start_char: usize, end_char: usize) {
+        let start = self.byte_index(start_char);
+        let end = self.byte_index(end_char);
+        self.text.drain(start..end);
+    }
+
     fn backspace(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
         }
-        let end = self.byte_index(self.cursor);
-        let start = self.byte_index(self.cursor - 1);
-        self.text.drain(start..end);
+        self.drain_chars(self.cursor - 1, self.cursor);
         self.cursor -= 1;
         true
     }
@@ -602,9 +573,7 @@ impl EditBuffer {
         if self.cursor >= self.char_len() {
             return false;
         }
-        let start = self.byte_index(self.cursor);
-        let end = self.byte_index(self.cursor + 1);
-        self.text.drain(start..end);
+        self.drain_chars(self.cursor, self.cursor + 1);
         true
     }
 
@@ -630,70 +599,37 @@ impl EditBuffer {
 
     #[cfg_attr(not(unix), allow(dead_code))]
     fn move_line_home(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut pos = self.cursor.min(chars.len());
-        while pos > 0 && chars[pos - 1] != '\n' {
-            pos -= 1;
-        }
-        self.cursor = pos;
+        let chars = self.chars();
+        self.cursor = line_bounds(&chars, self.cursor.min(chars.len())).0;
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     fn move_line_end(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut pos = self.cursor.min(chars.len());
-        while pos < chars.len() && chars[pos] != '\n' {
-            pos += 1;
-        }
-        self.cursor = pos;
+        let chars = self.chars();
+        self.cursor = line_bounds(&chars, self.cursor.min(chars.len())).1;
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     fn move_word_left(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut pos = self.cursor.min(chars.len());
-        while pos > 0 && chars[pos - 1].is_whitespace() {
-            pos -= 1;
-        }
-        while pos > 0 && !chars[pos - 1].is_whitespace() {
-            pos -= 1;
-        }
-        self.cursor = pos;
+        let chars = self.chars();
+        self.cursor = prev_word_start(&chars, self.cursor.min(chars.len()));
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     fn move_word_right(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut pos = self.cursor.min(chars.len());
-        while pos < chars.len() && !chars[pos].is_whitespace() {
-            pos += 1;
-        }
-        while pos < chars.len() && chars[pos].is_whitespace() {
-            pos += 1;
-        }
-        self.cursor = pos;
+        let chars = self.chars();
+        self.cursor = next_word_end(&chars, self.cursor.min(chars.len()), false);
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     fn delete_next_word(&mut self) -> bool {
-        let chars: Vec<char> = self.text.chars().collect();
-        let start_pos = self.cursor.min(chars.len());
-        if start_pos >= chars.len() {
+        let chars = self.chars();
+        let start = self.cursor.min(chars.len());
+        if start >= chars.len() {
             return false;
         }
-        let mut end_pos = start_pos;
-        while end_pos < chars.len() && chars[end_pos].is_whitespace() {
-            end_pos += 1;
-        }
-        while end_pos < chars.len() && !chars[end_pos].is_whitespace() {
-            end_pos += 1;
-        }
-        let start = self.byte_index(start_pos);
-        let end = self.byte_index(end_pos);
-        self.text.drain(start..end);
+        let end = next_word_end(&chars, start, true);
+        self.drain_chars(start, end);
         true
     }
 
@@ -703,69 +639,41 @@ impl EditBuffer {
         if len < 2 || self.cursor == 0 {
             return;
         }
-        let right = if self.cursor >= len {
-            len - 1
-        } else {
-            self.cursor
-        };
-        let left = right - 1;
-        let mut chars: Vec<char> = self.text.chars().collect();
-        chars.swap(left, right);
+        let right = self.cursor.min(len - 1);
+        let mut chars = self.chars();
+        chars.swap(right - 1, right);
         self.text = chars.into_iter().collect();
         self.cursor = (right + 1).min(len);
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     fn move_up_line(&mut self) -> bool {
-        let chars: Vec<char> = self.text.chars().collect();
+        let chars = self.chars();
         let pos = self.cursor.min(chars.len());
-        let mut line_start = pos;
-        while line_start > 0 && chars[line_start - 1] != '\n' {
-            line_start -= 1;
-        }
+        let (line_start, _) = line_bounds(&chars, pos);
         if line_start == 0 {
             return false;
         }
-        let col = pos - line_start;
-        let prev_line_end = line_start - 1;
-        let mut prev_line_start = prev_line_end;
-        while prev_line_start > 0 && chars[prev_line_start - 1] != '\n' {
-            prev_line_start -= 1;
-        }
-        let prev_len = prev_line_end - prev_line_start;
-        self.cursor = prev_line_start + col.min(prev_len);
+        let (prev_start, prev_end) = line_bounds(&chars, line_start - 1);
+        self.cursor = prev_start + (pos - line_start).min(prev_end - prev_start);
         true
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     fn move_down_line(&mut self) -> bool {
-        let chars: Vec<char> = self.text.chars().collect();
+        let chars = self.chars();
         let pos = self.cursor.min(chars.len());
-        let mut line_start = pos;
-        while line_start > 0 && chars[line_start - 1] != '\n' {
-            line_start -= 1;
-        }
-        let mut line_end = pos;
-        while line_end < chars.len() && chars[line_end] != '\n' {
-            line_end += 1;
-        }
+        let (line_start, line_end) = line_bounds(&chars, pos);
         if line_end >= chars.len() {
             return false;
         }
-        let col = pos - line_start;
-        let next_line_start = line_end + 1;
-        let mut next_line_end = next_line_start;
-        while next_line_end < chars.len() && chars[next_line_end] != '\n' {
-            next_line_end += 1;
-        }
-        let next_len = next_line_end - next_line_start;
-        self.cursor = next_line_start + col.min(next_len);
+        let (next_start, next_end) = line_bounds(&chars, line_end + 1);
+        self.cursor = next_start + (pos - line_start).min(next_end - next_start);
         true
     }
 
     fn clear_to_start(&mut self) {
-        let end = self.byte_index(self.cursor);
-        self.text.drain(0..end);
+        self.drain_chars(0, self.cursor);
         self.cursor = 0;
     }
 
@@ -778,17 +686,9 @@ impl EditBuffer {
         if self.cursor == 0 {
             return false;
         }
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut new_cursor = self.cursor;
-        while new_cursor > 0 && chars[new_cursor - 1].is_whitespace() {
-            new_cursor -= 1;
-        }
-        while new_cursor > 0 && !chars[new_cursor - 1].is_whitespace() {
-            new_cursor -= 1;
-        }
-        let start = self.byte_index(new_cursor);
-        let end = self.byte_index(self.cursor);
-        self.text.drain(start..end);
+        let chars = self.chars();
+        let new_cursor = prev_word_start(&chars, self.cursor.min(chars.len()));
+        self.drain_chars(new_cursor, self.cursor);
         self.cursor = new_cursor;
         true
     }
@@ -830,6 +730,40 @@ impl EditBuffer {
         self.cursor = self.char_len();
         true
     }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn line_bounds(chars: &[char], pos: usize) -> (usize, usize) {
+    let mut start = pos;
+    while start > 0 && chars[start - 1] != '\n' {
+        start -= 1;
+    }
+    let mut end = pos;
+    while end < chars.len() && chars[end] != '\n' {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn prev_word_start(chars: &[char], mut pos: usize) -> usize {
+    while pos > 0 && chars[pos - 1].is_whitespace() {
+        pos -= 1;
+    }
+    while pos > 0 && !chars[pos - 1].is_whitespace() {
+        pos -= 1;
+    }
+    pos
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn next_word_end(chars: &[char], mut pos: usize, ws_first: bool) -> usize {
+    while pos < chars.len() && chars[pos].is_whitespace() == ws_first {
+        pos += 1;
+    }
+    while pos < chars.len() && chars[pos].is_whitespace() != ws_first {
+        pos += 1;
+    }
+    pos
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -914,19 +848,23 @@ fn normalize_command_name(name: &str) -> String {
 
 fn filter_command_items(token: &str, commands: &[CommandItem]) -> Vec<MenuItem> {
     let query = token.to_lowercase();
-    let mut prefix_matches: Vec<MenuItem> = commands
+    let normalized: Vec<MenuItem> = commands
         .iter()
         .map(|cmd| MenuItem {
             value: normalize_command_name(&cmd.name),
             description: cmd.description.clone(),
         })
-        .filter(|item| item.value.to_lowercase().starts_with(&query))
         .collect();
 
-    if !prefix_matches.is_empty() {
-        prefix_matches.sort_by(|a, b| a.value.cmp(&b.value));
-        prefix_matches.dedup_by(|a, b| a.value == b.value);
-        return prefix_matches;
+    let mut prefix: Vec<MenuItem> = normalized
+        .iter()
+        .filter(|item| item.value.to_lowercase().starts_with(&query))
+        .cloned()
+        .collect();
+    if !prefix.is_empty() {
+        prefix.sort_by(|a, b| a.value.cmp(&b.value));
+        prefix.dedup_by(|a, b| a.value == b.value);
+        return prefix;
     }
 
     let query_bare = query.strip_prefix('/').unwrap_or(&query);
@@ -934,29 +872,17 @@ fn filter_command_items(token: &str, commands: &[CommandItem]) -> Vec<MenuItem> 
         return Vec::new();
     }
 
-    let mut sub_matches: Vec<(bool, MenuItem)> = commands
-        .iter()
-        .filter_map(|cmd| {
-            let value = normalize_command_name(&cmd.name);
-            let name_hit = value.to_lowercase().contains(query_bare);
-            let desc_hit = cmd.description.to_lowercase().contains(query_bare);
-            if name_hit || desc_hit {
-                Some((
-                    !name_hit,
-                    MenuItem {
-                        value,
-                        description: cmd.description.clone(),
-                    },
-                ))
-            } else {
-                None
-            }
+    let mut sub: Vec<(bool, MenuItem)> = normalized
+        .into_iter()
+        .filter_map(|item| {
+            let name_hit = item.value.to_lowercase().contains(query_bare);
+            let desc_hit = item.description.to_lowercase().contains(query_bare);
+            (name_hit || desc_hit).then_some((!name_hit, item))
         })
         .collect();
-
-    sub_matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.value.cmp(&b.1.value)));
-    sub_matches.dedup_by(|a, b| a.1.value == b.1.value);
-    sub_matches.into_iter().map(|(_, item)| item).collect()
+    sub.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.value.cmp(&b.1.value)));
+    sub.dedup_by(|a, b| a.1.value == b.1.value);
+    sub.into_iter().map(|(_, item)| item).collect()
 }
 
 fn path_menu_items(token: &str, cwd: &Path) -> Vec<MenuItem> {
@@ -1081,17 +1007,16 @@ fn longest_common_prefix(items: &[String]) -> String {
     prefix.into_iter().collect()
 }
 
-fn escape_history_entry(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    for ch in line.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
+fn trim_history(entries: &mut Vec<String>) {
+    if entries.len() > MAX_HISTORY {
+        entries.drain(0..entries.len() - MAX_HISTORY);
     }
-    out
+}
+
+fn escape_history_entry(line: &str) -> String {
+    line.replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 fn unescape_history_entry(line: &str) -> String {
@@ -1102,12 +1027,11 @@ fn unescape_history_entry(line: &str) -> String {
             match chars.next() {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
+                Some('\\') | None => out.push('\\'),
                 Some(other) => {
                     out.push('\\');
                     out.push(other);
                 }
-                None => out.push('\\'),
             }
         } else {
             out.push(ch);
@@ -1126,18 +1050,13 @@ fn load_history(path: &Path) -> Vec<String> {
             continue;
         }
         let decoded = unescape_history_entry(raw_line);
-        if decoded.trim().is_empty() {
-            continue;
-        }
-        if entries.last().map(|s: &String| s.as_str()) == Some(decoded.as_str()) {
+        if decoded.trim().is_empty() || entries.last().map(String::as_str) == Some(decoded.as_str())
+        {
             continue;
         }
         entries.push(decoded);
     }
-    if entries.len() > MAX_HISTORY {
-        let overflow = entries.len() - MAX_HISTORY;
-        entries.drain(0..overflow);
-    }
+    trim_history(&mut entries);
     entries
 }
 
@@ -1214,60 +1133,61 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 #[cfg(unix)]
-fn format_menu_row(item: &MenuItem, selected: bool) -> String {
-    let content_budget = MAX_MENU_LINE_WIDTH.saturating_sub(4);
-    let name_len = item.value.chars().count();
-    let (name_display, desc_display) = if item.description.is_empty() {
-        let padded_width = name_len.max(MENU_NAME_WIDTH).min(content_budget);
-        (
-            format!(
-                "{:<width$}",
-                truncate_chars(&item.value, content_budget),
-                width = padded_width
-            ),
-            String::new(),
-        )
+fn terminal_cols() -> usize {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_col > 0 {
+        (ws.ws_col as usize).max(20)
     } else {
-        let name_col = if name_len <= MENU_NAME_WIDTH {
-            MENU_NAME_WIDTH
-        } else {
-            name_len.min(40)
-        };
-        let desc_budget = content_budget.saturating_sub(name_col + 1);
-        (
-            format!(
-                "{:<width$}",
-                truncate_chars(&item.value, name_col),
-                width = name_col
-            ),
-            truncate_chars(&item.description, desc_budget),
-        )
-    };
-
-    if selected {
-        format!("  \x1b[36;1m▸ {name_display}\x1b[0m \x1b[90m{desc_display}\x1b[0m")
-    } else {
-        format!("    {name_display} \x1b[90m{desc_display}\x1b[0m")
+        80
     }
 }
 
 #[cfg(unix)]
-fn render_menu(stdout: &mut io::Stdout, menu: &MenuView) -> io::Result<usize> {
+fn format_menu_row(item: &MenuItem, selected: bool, max_width: usize) -> String {
+    let content_budget = max_width.saturating_sub(4);
+    let marker = if selected { "  \x1b[36;1m▸ " } else { "    " };
+    let reset = if selected { "\x1b[0m" } else { "" };
+
+    if item.description.is_empty() || content_budget <= MENU_NAME_WIDTH + 4 {
+        let name = truncate_chars(&item.value, content_budget);
+        return format!("{marker}{name}{reset}");
+    }
+
+    let name_col = item
+        .value
+        .chars()
+        .count()
+        .clamp(MENU_NAME_WIDTH, 40)
+        .min(content_budget.saturating_sub(2));
+    let desc_budget = content_budget.saturating_sub(name_col + 1);
+    let name = format!(
+        "{:<width$}",
+        truncate_chars(&item.value, name_col),
+        width = name_col
+    );
+    let desc = truncate_chars(&item.description, desc_budget);
+    format!("{marker}{name}{reset} \x1b[90m{desc}\x1b[0m")
+}
+
+#[cfg(unix)]
+fn render_menu(stdout: &mut io::Stdout, menu: &MenuView, cols: usize) -> io::Result<usize> {
     if menu.items.is_empty() {
         return Ok(0);
     }
+    let max_width = cols.saturating_sub(2).min(MAX_MENU_LINE_WIDTH);
     let (win_start, win_end) = menu_window(menu.items.len(), menu.selected, MAX_MENU_ROWS);
     for (offset, item) in menu.items[win_start..win_end].iter().enumerate() {
-        let row = format_menu_row(item, win_start + offset == menu.selected);
-        stdout.write_all(b"\r\n")?;
-        stdout.write_all(row.as_bytes())?;
+        let row = format_menu_row(item, win_start + offset == menu.selected, max_width);
+        write!(stdout, "\r\n{row}")?;
     }
-    write!(
-        stdout,
-        "\r\n  \x1b[90m↑/↓ navigate · Tab complete · Enter run · Esc close  ({}/{})\x1b[0m",
+    let footer = format!(
+        "↑/↓ navigate · Tab complete · Enter run · Esc close  ({}/{})",
         menu.selected + 1,
         menu.items.len()
-    )?;
+    );
+    let footer = truncate_chars(&footer, max_width.saturating_sub(2));
+    write!(stdout, "\r\n  \x1b[90m{footer}\x1b[0m")?;
     Ok((win_end - win_start) + 1)
 }
 
@@ -1279,38 +1199,53 @@ fn render_buffer(
     menu: Option<&MenuView>,
     state: &mut RenderState,
 ) -> io::Result<()> {
+    let cols = terminal_cols();
     if state.cursor_row > 0 {
         write!(stdout, "\x1b[{}A", state.cursor_row)?;
     }
     stdout.write_all(b"\r\x1b[J")?;
 
-    let mut total_rows = 1usize;
-    stdout.write_all(prompt.as_bytes())?;
-    for part in buf.as_str().split('\n') {
-        if total_rows > 1 {
+    let cursor_byte = buf.byte_index(buf.cursor);
+    let prompt_w = visible_width(prompt);
+    let cont_w = CONTINUATION_PROMPT.chars().count();
+    let (mut total_rows, mut cursor_row, mut cursor_col, mut byte_pos) = (0, 0, 0, 0);
+
+    for (i, part) in buf.as_str().split('\n').enumerate() {
+        let prefix_w = if i == 0 {
+            stdout.write_all(prompt.as_bytes())?;
+            prompt_w
+        } else {
             stdout.write_all(b"\r\n")?;
             stdout.write_all(CONTINUATION_PROMPT.as_bytes())?;
+            cont_w
+        };
+        stdout.write_all(buf.render_line_display(part).as_bytes())?;
+
+        let line_w = prefix_w + buf.display_width_of(part);
+        let line_rows = if line_w == 0 {
+            1
+        } else {
+            line_w.div_ceil(cols)
+        };
+        let part_end = byte_pos + part.len();
+        if cursor_byte >= byte_pos && cursor_byte <= part_end {
+            let c_off = prefix_w + buf.display_width_of(&buf.text[byte_pos..cursor_byte]);
+            if c_off == line_w && line_w > 0 && line_w.is_multiple_of(cols) {
+                cursor_row = total_rows + line_rows - 1;
+                cursor_col = cols - 1;
+            } else {
+                cursor_row = total_rows + c_off / cols;
+                cursor_col = c_off % cols;
+            }
         }
-        let rendered = buf.render_line_display(part);
-        stdout.write_all(rendered.as_bytes())?;
-        total_rows += 1;
+        total_rows += line_rows;
+        byte_pos = part_end + 1;
     }
-    total_rows -= 1;
 
     let extra_rows = match menu {
-        Some(view) => render_menu(stdout, view)?,
+        Some(view) => render_menu(stdout, view, cols)?,
         None => 0,
     };
-
-    let before_cursor = &buf.text[..buf.byte_index(buf.cursor)];
-    let cursor_row = before_cursor.matches('\n').count();
-    let line_prefix_width = if cursor_row == 0 {
-        visible_width(prompt)
-    } else {
-        CONTINUATION_PROMPT.chars().count()
-    };
-    let tail = before_cursor.rsplit('\n').next().unwrap_or("");
-    let cursor_col = line_prefix_width + buf.display_width_of(tail);
 
     let rows_from_bottom = total_rows.saturating_sub(1 + cursor_row) + extra_rows;
     if rows_from_bottom > 0 {
@@ -1457,29 +1392,23 @@ fn read_key(reader: &mut io::StdinLock<'_>) -> io::Result<Option<Key>> {
 
 #[cfg(unix)]
 fn read_utf8_char(reader: &mut io::StdinLock<'_>, first: u8) -> io::Result<Key> {
-    let width = if first & 0xe0 == 0xc0 {
-        2
-    } else if first & 0xf0 == 0xe0 {
-        3
-    } else if first & 0xf8 == 0xf0 {
-        4
-    } else {
-        return Ok(Key::Unknown);
+    let width = match first {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => return Ok(Key::Unknown),
     };
-
-    let mut bytes = [0u8; 4];
-    bytes[0] = first;
-    for slot in bytes.iter_mut().take(width).skip(1) {
-        match read_byte(reader)? {
-            Some(next) => *slot = next,
-            None => return Ok(Key::Unknown),
-        }
+    let mut bytes = [first, 0, 0, 0];
+    for slot in &mut bytes[1..width] {
+        let Some(next) = read_byte(reader)? else {
+            return Ok(Key::Unknown);
+        };
+        *slot = next;
     }
-
-    match std::str::from_utf8(&bytes[..width]) {
-        Ok(s) => Ok(s.chars().next().map(Key::Char).unwrap_or(Key::Unknown)),
-        Err(_) => Ok(Key::Unknown),
-    }
+    Ok(std::str::from_utf8(&bytes[..width])
+        .ok()
+        .and_then(|s| s.chars().next())
+        .map_or(Key::Unknown, Key::Char))
 }
 
 #[cfg(unix)]

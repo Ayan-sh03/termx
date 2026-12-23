@@ -1,5 +1,9 @@
-use std::io::{self, IsTerminal};
-use std::sync::OnceLock;
+use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 static COLOR: OnceLock<bool> = OnceLock::new();
 
@@ -317,6 +321,109 @@ pub fn format_usage_detailed(
 
 pub fn clear_screen() {
     print!("\x1b[2J\x1b[H");
-    use std::io::Write;
     let _ = io::stdout().flush();
+}
+
+/// Live braille terminal spinner that pauses cleanly around streamed output.
+pub struct Loader {
+    active: AtomicBool,
+    stop: AtomicBool,
+    tty: bool,
+    label: Mutex<String>,
+    started: Mutex<Instant>,
+}
+
+impl Loader {
+    /// Start a spinner task when `enabled && stdout.is_terminal()`.
+    /// Pass an empty `initial_label` to create the loader paused until [`Self::set_label`].
+    pub fn start(enabled: bool, initial_label: &str) -> Arc<Self> {
+        let tty = enabled && io::stdout().is_terminal();
+        let active = !initial_label.is_empty();
+        let loader = Arc::new(Self {
+            active: AtomicBool::new(active),
+            stop: AtomicBool::new(false),
+            tty,
+            label: Mutex::new(initial_label.to_string()),
+            started: Mutex::new(Instant::now()),
+        });
+        if tty && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&loader);
+            handle.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(80));
+                let mut idx = 0usize;
+                loop {
+                    tick.tick().await;
+                    let Some(loader) = weak.upgrade() else {
+                        break;
+                    };
+                    if loader.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !loader.active.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let frame = SPINNER_FRAMES[idx % SPINNER_FRAMES.len()];
+                    idx = idx.wrapping_add(1);
+                    let label = loader.label.lock().map(|g| g.clone()).unwrap_or_default();
+                    let secs = loader
+                        .started
+                        .lock()
+                        .map(|s| s.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    let line = if secs >= 2.0 {
+                        format!(
+                            "\r\x1b[2K{} {} {}",
+                            cyan(frame),
+                            dim(label),
+                            dim(format!("{:.1}s", secs))
+                        )
+                    } else {
+                        format!("\r\x1b[2K{} {}", cyan(frame), dim(label))
+                    };
+                    print!("{}", line);
+                    let _ = io::stdout().flush();
+                }
+            });
+        }
+        loader
+    }
+
+    /// Update the spinner label and resume displaying if paused.
+    pub fn set_label(&self, label: &str) {
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut g) = self.label.lock() {
+            *g = label.to_string();
+        }
+        if !self.active.swap(true, Ordering::SeqCst)
+            && let Ok(mut s) = self.started.lock()
+        {
+            *s = Instant::now();
+        }
+    }
+
+    /// Pause the spinner and immediately clear the terminal line.
+    pub fn pause(&self) {
+        if self.active.swap(false, Ordering::SeqCst) && self.tty {
+            print!("\r\x1b[2K");
+            let _ = io::stdout().flush();
+        }
+    }
+
+    /// Stop the spinner task permanently and clear the terminal line.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.pause();
+    }
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if *self.active.get_mut() && self.tty {
+            print!("\r\x1b[2K");
+            let _ = io::stdout().flush();
+        }
+    }
 }

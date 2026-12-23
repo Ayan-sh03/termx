@@ -16,7 +16,7 @@ pub use self::apply_patch::{affected_paths, apply_patch};
 #[allow(unused_imports)]
 pub use self::approval::requires_approval;
 pub use self::ask_orackle::ask_orackle;
-pub use self::bash::{bash, bash_background};
+pub use self::bash::bash;
 #[allow(unused_imports)]
 pub use self::edit_file::{edit_file, edit_file_with};
 pub use self::glob::glob_files;
@@ -117,6 +117,45 @@ impl ToolOutcome {
     }
 }
 
+fn resolve_in_cwd(path: &str, cwd: &Path) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return cwd.display().to_string();
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        trimmed.to_string()
+    } else {
+        cwd.join(p).display().to_string()
+    }
+}
+
+fn resolve_patch_paths(patch: &str, cwd: &Path) -> String {
+    let mut out = String::with_capacity(patch.len());
+    for line in patch.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let mut rewritten = None;
+        for prefix in ["*** Add File:", "*** Update File:", "*** Delete File:"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let raw = rest.trim();
+                if !raw.is_empty() && !Path::new(raw).is_absolute() {
+                    let nl = if line.ends_with("\r\n") {
+                        "\r\n"
+                    } else if line.ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    rewritten = Some(format!("{} {}{}", prefix, resolve_in_cwd(raw, cwd), nl));
+                }
+                break;
+            }
+        }
+        out.push_str(rewritten.as_deref().unwrap_or(line));
+    }
+    out
+}
+
 fn from_result(result: Result<String, String>) -> ToolOutcome {
     match result {
         Ok(output) => ToolOutcome::ok(output),
@@ -141,8 +180,11 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
 
     match name {
         "list_dir" => {
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-            match list_dir_checked(path) {
+            let path = resolve_in_cwd(
+                args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+                &ctx.cwd,
+            );
+            match list_dir_checked(&path) {
                 Ok(entries) if entries.is_empty() => {
                     ToolOutcome::ok(format!("Directory {} is empty", path))
                 }
@@ -157,6 +199,10 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
         }
         "read_file" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if path.trim().is_empty() {
+                return ToolOutcome::error("path is required");
+            }
+            let path = resolve_in_cwd(path, &ctx.cwd);
             let start = args
                 .get("start_line")
                 .and_then(|v| v.as_u64())
@@ -165,15 +211,15 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
                 .get("end_line")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize);
-            from_result(read_file(path, start, end))
+            from_result(read_file(&path, start, end))
         }
         "write_file" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             match enforce_read_before_write(path, ctx) {
-                Ok(()) => {
-                    let outcome = from_result(write_file(path, content));
-                    append_lsp_diagnostics(outcome, &[path.to_string()], ctx)
+                Ok(resolved) => {
+                    let outcome = from_result(write_file(&resolved, content));
+                    append_lsp_diagnostics(outcome, &[resolved], ctx).await
                 }
                 Err(err) => ToolOutcome::error(err),
             }
@@ -187,9 +233,10 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             match enforce_read_before_write(path, ctx) {
-                Ok(()) => {
-                    let outcome = from_result(edit_file_with(path, old_str, new_str, replace_all));
-                    append_lsp_diagnostics(outcome, &[path.to_string()], ctx)
+                Ok(resolved) => {
+                    let outcome =
+                        from_result(edit_file_with(&resolved, old_str, new_str, replace_all));
+                    append_lsp_diagnostics(outcome, &[resolved], ctx).await
                 }
                 Err(err) => ToolOutcome::error(err),
             }
@@ -203,21 +250,27 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
                 .and_then(|v| v.as_str())
                 .unwrap_or("after");
             match enforce_read_before_write(path, ctx) {
-                Ok(()) => {
-                    let outcome = from_result(insert_in_file(path, anchor, content, position));
-                    append_lsp_diagnostics(outcome, &[path.to_string()], ctx)
+                Ok(resolved) => {
+                    let outcome = from_result(insert_in_file(&resolved, anchor, content, position));
+                    append_lsp_diagnostics(outcome, &[resolved], ctx).await
                 }
                 Err(err) => ToolOutcome::error(err),
             }
         }
         "glob" => {
             let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-            from_result(glob_files(pattern, path))
+            let path = resolve_in_cwd(
+                args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+                &ctx.cwd,
+            );
+            from_result(glob_files(pattern, &path))
         }
         "grep" => {
             let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let path = resolve_in_cwd(
+                args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+                &ctx.cwd,
+            );
             let include = args.get("include").and_then(|v| v.as_str());
             let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool());
             let fixed_strings = args
@@ -230,7 +283,7 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
                 .map(|n| n as usize);
             from_result(grep(GrepOptions {
                 pattern,
-                path,
+                path: &path,
                 include,
                 case_sensitive,
                 fixed_strings,
@@ -239,9 +292,12 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
         }
         "search_in_files" => {
             let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let path = resolve_in_cwd(
+                args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+                &ctx.cwd,
+            );
             let case_sensitive = args.get("case_sensitive").and_then(|v| v.as_bool());
-            from_result(search_in_files(pattern, path, case_sensitive))
+            from_result(search_in_files(pattern, &path, case_sensitive))
         }
         "bash" => {
             let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -251,28 +307,48 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if background {
-                from_result(bash_background(command, &ctx.denied_commands))
-            } else if ctx.stream_bash
-                && let Some(sink) = &ctx.sink
-            {
-                let sink = sink.clone();
-                let handler: bash::BashChunkHandler = Arc::new(move |chunk: &str| {
-                    (sink)(crate::agent::AgentEvent::ToolOutput {
-                        name: "bash".to_string(),
-                        chunk: chunk.to_string(),
-                    });
-                });
-                from_result(
-                    bash::bash_streaming(command, timeout, &ctx.denied_commands, Some(handler))
-                        .await,
-                )
+                from_result(bash::bash_background_in_dir(
+                    command,
+                    &ctx.denied_commands,
+                    Some(&ctx.cwd),
+                ))
             } else {
-                from_result(bash(command, timeout, &ctx.denied_commands).await)
+                let handler = if ctx.stream_bash {
+                    ctx.sink.clone().map(|sink| {
+                        Arc::new(move |chunk: &str| {
+                            (sink)(crate::agent::AgentEvent::ToolOutput {
+                                name: "bash".to_string(),
+                                chunk: chunk.to_string(),
+                            });
+                        }) as bash::BashChunkHandler
+                    })
+                } else {
+                    None
+                };
+                from_result(
+                    bash::bash_streaming_in_dir(
+                        command,
+                        timeout,
+                        &ctx.denied_commands,
+                        Some(&ctx.cwd),
+                        handler,
+                    )
+                    .await,
+                )
             }
         }
         "run_shell" => {
             let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            from_result(bash(command, Some(30), &ctx.denied_commands).await)
+            from_result(
+                bash::bash_streaming_in_dir(
+                    command,
+                    Some(30),
+                    &ctx.denied_commands,
+                    Some(&ctx.cwd),
+                    None,
+                )
+                .await,
+            )
         }
         "webfetch" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -285,36 +361,20 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
             if patch.trim().is_empty() {
                 ToolOutcome::error("apply_patch requires patch text")
             } else {
-                let paths = affected_paths(patch);
-                let mut blocked: Option<String> = None;
-                for path in &paths {
-                    if Path::new(path).exists() {
-                        let normalized = normalize_path(path);
-                        if !ctx.read_files.contains(&normalized) && !ctx.read_files.contains(path) {
-                            blocked = Some(format!(
-                                "Policy: read '{}' before patching it. Call read_file first.",
-                                path
-                            ));
-                            break;
-                        }
-                        if let Some(recorded) = ctx.read_stamps.get(&normalized)
-                            && let Some(current) = file_stamp(path)
-                            && current != *recorded
-                        {
-                            blocked = Some(format!(
-                                "Policy: '{}' changed on disk since you last read it. Call read_file again before editing.",
-                                path
-                            ));
-                            break;
-                        }
-                    }
-                }
-                match blocked {
-                    Some(err) => ToolOutcome::error(err),
-                    None => {
-                        let outcome = from_result(apply_patch(patch));
-                        append_lsp_diagnostics(outcome, &paths, ctx)
-                    }
+                let patch = if std::env::current_dir().ok().as_deref() == Some(ctx.cwd.as_path()) {
+                    patch.to_string()
+                } else {
+                    resolve_patch_paths(patch, &ctx.cwd)
+                };
+                let paths = affected_paths(&patch);
+                if let Some(err) = paths
+                    .iter()
+                    .find_map(|path| enforce_read_before_write(path, ctx).err())
+                {
+                    ToolOutcome::error(err)
+                } else {
+                    let outcome = from_result(apply_patch(&patch));
+                    append_lsp_diagnostics(outcome, &paths, ctx).await
                 }
             }
         }
@@ -335,7 +395,7 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
         "todoread" => ToolOutcome::ok(format_todos(&ctx.todos)),
         "task" => task::run(args, ctx).await,
         "ask_user" => ask_user(args, ctx).await,
-        "lsp" => execute_lsp(args, ctx),
+        "lsp" => execute_lsp(args, ctx).await,
         "oracle" | "ask_orackle" => {
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let oracle_llm = ctx
@@ -351,56 +411,68 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome
     }
 }
 
-fn execute_lsp(args: &Value, ctx: &ToolContext) -> ToolOutcome {
+async fn with_lsp<T: Send + 'static>(
+    lsp: &Arc<std::sync::Mutex<crate::lsp::LspManager>>,
+    f: impl FnOnce(&mut crate::lsp::LspManager) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let lsp = lsp.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut mgr = lsp
+            .lock()
+            .map_err(|_| "LSP manager lock poisoned".to_string())?;
+        f(&mut mgr)
+    })
+    .await
+    .map_err(|err| format!("LSP task failed: {}", err))?
+}
+
+async fn execute_lsp(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let path_opt = args
         .get("path")
         .and_then(|v| v.as_str())
-        .filter(|p| !p.trim().is_empty());
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| PathBuf::from(resolve_in_cwd(p, &ctx.cwd)));
 
     match action {
         "diagnostics" => {
             let Some(lsp) = &ctx.lsp else {
                 return ToolOutcome::ok("No diagnostics.");
             };
-            let Ok(mut mgr) = lsp.lock() else {
-                return ToolOutcome::error("LSP manager lock poisoned");
-            };
-            let diags = mgr.diagnostics(path_opt.map(Path::new));
-            if diags.is_empty() {
-                ToolOutcome::ok("No diagnostics.")
-            } else {
-                ToolOutcome::ok(crate::lsp::format_diagnostics(&diags))
+            match with_lsp(lsp, move |mgr| Ok(mgr.diagnostics(path_opt.as_deref()))).await {
+                Ok(diags) if diags.is_empty() => ToolOutcome::ok("No diagnostics."),
+                Ok(diags) => ToolOutcome::ok(crate::lsp::format_diagnostics(&diags)),
+                Err(err) => ToolOutcome::error(err),
             }
         }
         "symbols" => {
-            let Some(path_str) = path_opt else {
+            let Some(path) = path_opt else {
                 return ToolOutcome::error("lsp symbols requires a 'path'");
             };
-            let path = Path::new(path_str);
-            if let Some(lsp) = &ctx.lsp
-                && let Ok(mut mgr) = lsp.lock()
-                && let Ok(symbols) = mgr.document_symbols(path)
-                && !symbols.is_empty()
-            {
-                let lines: Vec<String> = symbols
-                    .iter()
-                    .map(|s| match &s.detail {
-                        Some(detail) if !detail.is_empty() => {
-                            format!("{:>4}: {:<10} {} ({})", s.line, s.kind, s.name, detail)
-                        }
-                        _ => format!("{:>4}: {:<10} {}", s.line, s.kind, s.name),
-                    })
-                    .collect();
-                return ToolOutcome::ok(lines.join("\n"));
+            if let Some(lsp) = &ctx.lsp {
+                let p = path.clone();
+                if let Ok(symbols) = with_lsp(lsp, move |mgr| mgr.document_symbols(&p)).await
+                    && !symbols.is_empty()
+                {
+                    let lines: Vec<String> = symbols
+                        .iter()
+                        .map(|s| match &s.detail {
+                            Some(detail) if !detail.is_empty() => {
+                                format!("{:>4}: {:<10} {} ({})", s.line, s.kind, s.name, detail)
+                            }
+                            _ => format!("{:>4}: {:<10} {}", s.line, s.kind, s.name),
+                        })
+                        .collect();
+                    return ToolOutcome::ok(lines.join("\n"));
+                }
             }
-            match crate::outline::outline_file(path) {
+            match crate::outline::outline_file(&path) {
                 Ok(symbols) => ToolOutcome::ok(crate::outline::format_outline(&symbols)),
                 Err(err) => ToolOutcome::error(err),
             }
         }
         "definition" | "references" => {
-            let Some(path_str) = path_opt else {
+            let Some(path) = path_opt else {
                 return ToolOutcome::error(format!("lsp {} requires a 'path'", action));
             };
             let (line, col) = match parse_lsp_pos(args, action) {
@@ -410,15 +482,16 @@ fn execute_lsp(args: &Value, ctx: &ToolContext) -> ToolOutcome {
             let Some(lsp) = &ctx.lsp else {
                 return ToolOutcome::error("LSP is not available in this session");
             };
-            let Ok(mut mgr) = lsp.lock() else {
-                return ToolOutcome::error("LSP manager lock poisoned");
-            };
-            let result = if action == "definition" {
-                mgr.definition(Path::new(path_str), line, col)
-            } else {
-                mgr.references(Path::new(path_str), line, col)
-            };
-            match result {
+            let is_def = action == "definition";
+            match with_lsp(lsp, move |mgr| {
+                if is_def {
+                    mgr.definition(&path, line, col)
+                } else {
+                    mgr.references(&path, line, col)
+                }
+            })
+            .await
+            {
                 Ok(locs) if locs.is_empty() => ToolOutcome::ok("No results."),
                 Ok(locs) => ToolOutcome::ok(
                     locs.iter()
@@ -430,7 +503,7 @@ fn execute_lsp(args: &Value, ctx: &ToolContext) -> ToolOutcome {
             }
         }
         "hover" => {
-            let Some(path_str) = path_opt else {
+            let Some(path) = path_opt else {
                 return ToolOutcome::error("lsp hover requires a 'path'");
             };
             let (line, col) = match parse_lsp_pos(args, action) {
@@ -440,10 +513,7 @@ fn execute_lsp(args: &Value, ctx: &ToolContext) -> ToolOutcome {
             let Some(lsp) = &ctx.lsp else {
                 return ToolOutcome::error("LSP is not available in this session");
             };
-            let Ok(mut mgr) = lsp.lock() else {
-                return ToolOutcome::error("LSP manager lock poisoned");
-            };
-            match mgr.hover(Path::new(path_str), line, col) {
+            match with_lsp(lsp, move |mgr| mgr.hover(&path, line, col)).await {
                 Ok(Some(text)) if !text.trim().is_empty() => ToolOutcome::ok(text),
                 Ok(_) => ToolOutcome::ok("No hover info."),
                 Err(err) => ToolOutcome::error(err),
@@ -469,7 +539,7 @@ fn parse_lsp_pos(args: &Value, action: &str) -> Result<(u32, u32), String> {
     Ok((line, col))
 }
 
-fn append_lsp_diagnostics(
+async fn append_lsp_diagnostics(
     mut outcome: ToolOutcome,
     paths: &[String],
     ctx: &ToolContext,
@@ -480,13 +550,15 @@ fn append_lsp_diagnostics(
     let Some(lsp) = &ctx.lsp else {
         return outcome;
     };
-    let Ok(mut mgr) = lsp.lock() else {
-        return outcome;
-    };
-    let mut diags = Vec::new();
-    for path in paths {
-        diags.extend(mgr.notify_file_saved(Path::new(path)));
-    }
+    let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let diags = with_lsp(lsp, move |mgr| {
+        Ok(paths
+            .iter()
+            .flat_map(|path| mgr.notify_file_saved(path))
+            .collect::<Vec<_>>())
+    })
+    .await
+    .unwrap_or_default();
     if !diags.is_empty() {
         let formatted = crate::lsp::format_diagnostics(&diags);
         if !formatted.is_empty() {
@@ -573,22 +645,26 @@ async fn execute_codemode_nu(args: &Value, ctx: &ToolContext) -> ToolOutcome {
     }
 }
 
-fn enforce_read_before_write(path: &str, ctx: &ToolContext) -> Result<(), String> {
+fn enforce_read_before_write(path: &str, ctx: &ToolContext) -> Result<String, String> {
     if path.trim().is_empty() {
         return Err("path is required".to_string());
     }
-    if !Path::new(path).exists() {
-        return Ok(());
+    let resolved = resolve_in_cwd(path, &ctx.cwd);
+    if !Path::new(&resolved).exists() {
+        return Ok(resolved);
     }
-    let normalized = normalize_path(path);
-    if !ctx.read_files.contains(&normalized) && !ctx.read_files.contains(path) {
+    let normalized = normalize_path(&resolved);
+    if !ctx.read_files.contains(&normalized)
+        && !ctx.read_files.contains(&resolved)
+        && !ctx.read_files.contains(path)
+    {
         return Err(format!(
             "Policy: read '{}' before writing it. Call read_file first.",
             path
         ));
     }
     if let Some(recorded) = ctx.read_stamps.get(&normalized)
-        && let Some(current) = file_stamp(path)
+        && let Some(current) = file_stamp(&resolved)
         && current != *recorded
     {
         return Err(format!(
@@ -596,7 +672,7 @@ fn enforce_read_before_write(path: &str, ctx: &ToolContext) -> Result<(), String
             path
         ));
     }
-    Ok(())
+    Ok(resolved)
 }
 
 fn todo_write(args: &Value) -> ToolOutcome {

@@ -30,6 +30,7 @@ mod tests {
             hooks: Default::default(),
             role_llms: Default::default(),
             stream_bash: false,
+            cwd: None,
         }
     }
 
