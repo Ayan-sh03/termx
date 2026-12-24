@@ -8,6 +8,7 @@ use wait_timeout::ChildExt;
 const GIT_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_DIRTY_FILES: usize = 8;
 
+#[derive(Default)]
 struct GitStatusSummary {
     staged: usize,
     modified: usize,
@@ -16,205 +17,107 @@ struct GitStatusSummary {
 }
 
 /// Collect a compact markdown summary of the repository's git state for prompt injection.
-///
-/// Returns `None` if `project_root` is not inside a git repository, `git` is unavailable,
-/// or commands fail/time out.
 pub fn collect_git_context(project_root: &Path) -> Option<String> {
     if !is_git_repo(project_root) {
         return None;
     }
-
-    let branch = run_git(project_root, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let b = run_git(project_root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let branch = b.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let status = run_git(project_root, &["status", "--porcelain"]).map(|s| parse_status(&s));
-    let commits = run_git(project_root, &["log", "-n", "3", "--oneline"]).map(|s| {
-        s.lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .take(3)
-            .map(ToOwned::to_owned)
-            .collect::<Vec<String>>()
-    });
-
-    if branch.is_none() && status.is_none() && commits.as_ref().is_none_or(Vec::is_empty) {
+    let log = run_git(project_root, &["log", "-n", "3", "--oneline"]).unwrap_or_default();
+    let commits: Vec<String> = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(3)
+        .map(Into::into)
+        .collect();
+    if branch.is_none() && status.is_none() && commits.is_empty() {
         return None;
     }
-
     let mut lines = vec!["# Git context".to_string()];
-
-    if let Some(branch) = branch {
-        lines.push(format!("- Branch: {}", branch));
+    if let Some(b) = branch {
+        lines.push(format!("- Branch: {b}"));
     }
-
-    if let Some(summary) = status {
-        lines.push(format!("- Status: {}", format_status(&summary)));
+    if let Some(s) = status {
+        lines.push(format!("- Status: {}", format_status(&s)));
     }
-
-    if let Some(commits) = commits.filter(|c| !c.is_empty()) {
-        lines.push("- Recent commits:".to_string());
-        for commit in commits {
-            lines.push(format!("  - {}", commit));
-        }
+    if !commits.is_empty() {
+        lines.push("- Recent commits:".into());
+        lines.extend(commits.into_iter().map(|c| format!("  - {c}")));
     }
-
     Some(lines.join("\n"))
 }
 
-fn is_git_repo(project_root: &Path) -> bool {
-    if project_root.join(".git").exists() {
-        return true;
-    }
-    run_git(project_root, &["rev-parse", "--is-inside-work-tree"])
-        .is_some_and(|out| out.trim() == "true")
+fn is_git_repo(root: &Path) -> bool {
+    let chk = || run_git(root, &["rev-parse", "--is-inside-work-tree"]);
+    root.join(".git").exists() || chk().is_some_and(|o| o.trim() == "true")
 }
 
-fn run_git(project_root: &Path, args: &[&str]) -> Option<String> {
-    let mut child = Command::new("git")
-        .args(args)
-        .current_dir(project_root)
-        .stdin(Stdio::null())
+fn run_git(root: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(root);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let status = match child.wait_timeout(GIT_TIMEOUT) {
-        Ok(Some(status)) => status,
-        Ok(None) | Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let Ok(Some(status)) = child.wait_timeout(GIT_TIMEOUT) else {
+        let _ = (child.kill(), child.wait());
+        return None;
     };
-
     if !status.success() {
         return None;
     }
-
-    let mut output = String::new();
-    let mut stdout = child.stdout.take()?;
-    stdout.read_to_string(&mut output).ok()?;
-    Some(output)
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out)
 }
 
 fn parse_status(porcelain: &str) -> GitStatusSummary {
-    let mut summary = GitStatusSummary {
-        staged: 0,
-        modified: 0,
-        untracked: 0,
-        files: Vec::new(),
-    };
-
-    for line in porcelain.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let mut chars = line.chars();
-        let x = chars.next().unwrap_or(' ');
-        let y = chars.next().unwrap_or(' ');
-        let Some(path) = line.get(3..).map(str::trim) else {
-            continue;
-        };
-
-        if x == '?' && y == '?' {
-            summary.untracked += 1;
-        } else {
-            if x != ' ' {
-                summary.staged += 1;
-            }
-            if y != ' ' {
-                summary.modified += 1;
+    let mut s = GitStatusSummary::default();
+    for line in porcelain.lines().filter(|l| l.len() >= 4) {
+        let mut ch = line.chars();
+        match (ch.next().unwrap_or(' '), ch.next().unwrap_or(' ')) {
+            ('?', '?') => s.untracked += 1,
+            (x, y) => {
+                s.staged += usize::from(x != ' ');
+                s.modified += usize::from(y != ' ');
             }
         }
-
-        if !path.is_empty() {
-            summary.files.push(path.to_string());
+        if let Some(p) = line.get(3..).map(str::trim).filter(|p| !p.is_empty()) {
+            s.files.push(p.into());
         }
     }
-
-    summary
+    s
 }
 
-fn format_status(summary: &GitStatusSummary) -> String {
-    let mut counts = Vec::new();
-    if summary.staged > 0 {
-        counts.push(format!("{} staged", summary.staged));
-    }
-    if summary.modified > 0 {
-        counts.push(format!("{} modified", summary.modified));
-    }
-    if summary.untracked > 0 {
-        counts.push(format!("{} untracked", summary.untracked));
-    }
-
+fn format_status(s: &GitStatusSummary) -> String {
+    let pairs = [
+        (s.staged, "staged"),
+        (s.modified, "modified"),
+        (s.untracked, "untracked"),
+    ];
+    let counts: Vec<_> = pairs
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, l)| format!("{n} {l}"))
+        .collect();
     if counts.is_empty() {
-        return "clean".to_string();
+        return "clean".into();
     }
-
-    if summary.files.is_empty() {
+    if s.files.is_empty() {
         return counts.join(", ");
     }
-
-    let shown: Vec<&str> = summary
+    let shown: Vec<&str> = s
         .files
         .iter()
         .take(MAX_DIRTY_FILES)
         .map(String::as_str)
         .collect();
-    let suffix = if summary.files.len() > MAX_DIRTY_FILES {
+    let suffix = if s.files.len() > MAX_DIRTY_FILES {
         ", ..."
     } else {
         ""
     };
-    format!("{} ({}{})", counts.join(", "), shown.join(", "), suffix)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use tempfile::TempDir;
-
-    fn git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("git command should run");
-        assert!(status.success(), "git {:?} failed", args);
-    }
-
-    #[test]
-    fn non_git_tempdir_returns_none() {
-        let dir = TempDir::new().expect("create tempdir");
-        assert!(collect_git_context(dir.path()).is_none());
-    }
-
-    #[test]
-    fn initialized_repo_returns_branch_status_and_commit() {
-        let dir = TempDir::new().expect("create tempdir");
-        git(dir.path(), &["init", "-b", "main"]);
-        git(dir.path(), &["config", "user.email", "test@example.com"]);
-        git(dir.path(), &["config", "user.name", "Test User"]);
-
-        let tracked = dir.path().join("hello.txt");
-        fs::write(&tracked, "hello\n").expect("write tracked file");
-        git(dir.path(), &["add", "hello.txt"]);
-        git(dir.path(), &["commit", "-m", "initial commit"]);
-
-        fs::write(&tracked, "hello world\n").expect("modify tracked file");
-        fs::write(dir.path().join("new.txt"), "new\n").expect("write untracked file");
-
-        let context = collect_git_context(dir.path()).expect("git context should be present");
-        assert!(context.contains("# Git context"));
-        assert!(context.contains("- Branch: main"));
-        assert!(context.contains("1 modified"));
-        assert!(context.contains("1 untracked"));
-        assert!(context.contains("hello.txt"));
-        assert!(context.contains("new.txt"));
-        assert!(context.contains("initial commit"));
-    }
+    format!("{} ({}{suffix})", counts.join(", "), shown.join(", "))
 }

@@ -4,27 +4,14 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const MAX_HISTORY: usize = 500;
-const MAX_MENU_ROWS: usize = 8;
-const MAX_MENU_LINE_WIDTH: usize = 76;
-const MENU_NAME_WIDTH: usize = 16;
-const CONTINUATION_PROMPT: &str = "  ";
-const BRACKETED_PASTE_ENABLE: &str = "\x1b[?2004h";
-const BRACKETED_PASTE_DISABLE: &str = "\x1b[?2004l";
-const PASTE_START: &[u8] = b"200~";
-const PASTE_END: &[u8] = b"\x1b[201~";
-const PASTE_COLLAPSE_MIN_LINES: usize = 5;
-const PASTE_COLLAPSE_MIN_CHARS: usize = 400;
-const PASTE_SENTINEL_BASE: u32 = 0xE000;
-const PASTE_SENTINEL_MAX: u32 = 0xF8FF;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PasteChip {
-    content: String,
-    label: String, // e.g. "[+50 lines]" or "[+620 chars]"
-}
+#[cfg(unix)]
+const CSI: &str = "A:p B:n C:f D:b Z:Z H:a 1~:a 7~:a F:e 4~:e 8~:e 3~:X \
+1;5D:L 5D:L 1;3D:L 3D:L 1;5C:R 5C:R 1;3C:R 3C:R 3;5~:W 3;3~:W \
+127;5u:w 8;5u:w 127;3u:w 119;5u:w 99;5u:c 100;5u:d 117;5u:u 107;5u:k \
+108;5u:l 122;5u:z 13;2u:j 13;3u:j 27;2;13~:j";
 
 /// Slash command entry shown in the inline autocomplete dropdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,13 +24,12 @@ pub struct CommandItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadOutcome {
     Line(String),
-    /// User pressed Ctrl+C.
     Interrupted,
-    /// User pressed Ctrl+D on an empty buffer, or stdin reached EOF.
     Eof,
 }
 
 /// Interactive line editor with persistent history and live inline autocomplete.
+#[derive(Default)]
 pub struct LineEditor {
     history_path: Option<PathBuf>,
     history: Vec<String>,
@@ -53,32 +39,31 @@ pub struct LineEditor {
 }
 
 impl LineEditor {
-    /// Create a new editor, loading deduplicated history from `history_path` if present.
-    #[cfg(test)]
-    pub fn new(history_path: Option<PathBuf>, commands: Vec<String>) -> Self {
-        let items = commands
-            .into_iter()
-            .map(|name| CommandItem {
-                name,
-                description: String::new(),
-            })
-            .collect();
-        Self::with_command_items(history_path, items)
-    }
-
     /// Create a new editor with slash command entries including descriptions.
     pub fn with_command_items(history_path: Option<PathBuf>, commands: Vec<CommandItem>) -> Self {
-        let history = history_path
-            .as_deref()
-            .map(load_history)
-            .unwrap_or_default();
-        Self {
-            history_path,
-            history,
-            history_idx: None,
-            draft: String::new(),
+        let mut ed = Self {
             commands,
+            ..Default::default()
+        };
+        if let Some(p) = &history_path
+            && let Ok(text) = fs::read_to_string(p)
+        {
+            for raw in text.lines().filter(|l| !l.trim().is_empty()) {
+                let (mut s, mut cs) = (String::with_capacity(raw.len()), raw.chars());
+                while let Some(ch) = cs.next() {
+                    match (ch, if ch == '\\' { cs.next() } else { None }) {
+                        ('\\', Some('n')) => s.push('\n'),
+                        ('\\', Some('r')) => s.push('\r'),
+                        ('\\', Some('\\') | None) => s.push('\\'),
+                        ('\\', Some(o)) => s.extend(['\\', o]),
+                        (c, _) => s.push(c),
+                    }
+                }
+                ed.add_history(&s);
+            }
         }
+        ed.history_path = history_path;
+        ed
     }
 
     /// Replace the list of slash command items (with descriptions) available for autocomplete.
@@ -88,1873 +73,553 @@ impl LineEditor {
 
     /// Append a line to in-memory history and persist it if a history path is configured.
     pub fn add_history(&mut self, line: &str) {
-        if line.trim().is_empty() {
-            return;
-        }
-        if self.history.last().map(|s| s.as_str()) == Some(line) {
+        if line.trim().is_empty() || self.history.last().map(String::as_str) == Some(line) {
             return;
         }
         self.history.push(line.to_string());
-        trim_history(&mut self.history);
-        if let Some(path) = &self.history_path {
-            let _ = append_history_entry(path, line);
+        if self.history.len() > MAX_HISTORY {
+            self.history.drain(..self.history.len() - MAX_HISTORY);
+        }
+        if let Some(p) = &self.history_path {
+            if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                let _ = fs::create_dir_all(d);
+            }
+            let esc = line
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r");
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                let _ = writeln!(f, "{esc}");
+            }
         }
     }
 
-    /// Read a line from stdin using raw mode on Unix TTYs, falling back to `BufRead::read_line`.
+    /// Read a line using raw mode on Unix TTYs, falling back to `BufRead::read_line`.
     pub fn read_line(&mut self, prompt: &str) -> io::Result<ReadOutcome> {
-        self.reset_history_nav();
-
+        (self.history_idx, self.draft) = (None, String::new());
         #[cfg(unix)]
         if io::stdin().is_terminal() && io::stdout().is_terminal() {
             return self.read_line_raw(prompt);
         }
-
-        read_line_fallback(prompt)
-    }
-
-    fn reset_history_nav(&mut self) {
-        self.history_idx = None;
-        self.draft.clear();
-    }
-
-    fn history_prev(&mut self, buf: &mut EditBuffer) -> bool {
-        if self.history.is_empty() {
-            return false;
+        print!("{prompt}");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line)? == 0 {
+            return Ok(ReadOutcome::Eof);
         }
-        let next_idx = match self.history_idx {
-            None => {
-                self.draft = buf.as_str().to_string();
-                self.history.len() - 1
+        line.truncate(line.trim_end_matches(['\r', '\n']).len());
+        Ok(ReadOutcome::Line(line))
+    }
+}
+
+#[cfg(unix)]
+impl LineEditor {
+    fn menu(&self, b: &Buf, dis: bool, sel: &mut usize, prev: &mut String) -> Option<Menu> {
+        if dis {
+            return None;
+        }
+        let (start, end) = span(&b.chars(), b.cur, char::is_whitespace);
+        let tok = b.text[b.byte_at(start)..b.byte_at(end)].to_string();
+        let paste = tok.chars().any(|ch| b.pastes.contains_key(&ch));
+        let (cmd, mut ranked) = if paste {
+            prev.clear();
+            *sel = 0;
+            return None;
+        } else if !b.text.contains('\n') && start == 0 && tok.starts_with('/') {
+            let q = tok.to_lowercase();
+            let bare = q.strip_prefix('/').unwrap_or(&q);
+            let sub = tok.len() > 1 && !bare.is_empty();
+            let mut out = Vec::new();
+            for c in &self.commands {
+                let v = format!("/{}", c.name.strip_prefix('/').unwrap_or(&c.name));
+                let vl = v.to_lowercase();
+                let r = if vl.starts_with(&q) {
+                    0u8
+                } else if sub && vl.contains(bare) {
+                    1
+                } else if sub && c.description.to_lowercase().contains(bare) {
+                    2
+                } else {
+                    continue;
+                };
+                out.push((r, v, c.description.clone()));
             }
-            Some(0) => return false,
-            Some(idx) => idx - 1,
-        };
-        self.history_idx = Some(next_idx);
-        buf.replace(&self.history[next_idx]);
-        true
-    }
-
-    fn history_next(&mut self, buf: &mut EditBuffer) -> bool {
-        let Some(idx) = self.history_idx else {
-            return false;
-        };
-        if idx + 1 < self.history.len() {
-            let next_idx = idx + 1;
-            self.history_idx = Some(next_idx);
-            buf.replace(&self.history[next_idx]);
+            if out.iter().any(|r| r.0 == 0) {
+                out.retain(|r| r.0 == 0);
+            }
+            (true, out)
+        } else if let Some(raw) = tok.strip_prefix('@') {
+            let pos = raw.rfind('/');
+            let (dir, pfx) = pos.map_or(("", raw), |p| (&raw[..=p], &raw[p + 1..]));
+            let mut out = Vec::new();
+            let target = if dir.is_empty() { "." } else { dir };
+            if let Ok(entries) = fs::read_dir(target) {
+                for e in entries.flatten() {
+                    if let Ok(n) = e.file_name().into_string()
+                        && n.starts_with(pfx)
+                        && !matches!(n.as_str(), ".git" | "target")
+                    {
+                        let d = e.file_type().is_ok_and(|t| t.is_dir());
+                        let (suf, desc) = [("", ""), ("/", "dir")][usize::from(d)];
+                        out.push((0u8, format!("@{dir}{n}{suf}"), desc.into()));
+                    }
+                }
+            }
+            (false, out)
         } else {
-            self.history_idx = None;
-            let draft = self.draft.clone();
-            buf.replace(&draft);
+            prev.clear();
+            *sel = 0;
+            return None;
+        };
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.dedup_by(|a, b| a.1 == b.1);
+        let items: Vec<_> = ranked.into_iter().map(|(_, v, d)| (v, d)).collect();
+        if items.is_empty() {
+            (*prev, *sel) = (tok, 0);
+            return None;
         }
-        true
+        if *prev != tok {
+            (*prev, *sel) = (tok.clone(), 0);
+        } else if *sel >= items.len() {
+            *sel = 0;
+        }
+        Some(Menu(cmd, start, end, tok, items))
     }
 
-    #[cfg(unix)]
     fn read_line_raw(&mut self, prompt: &str) -> io::Result<ReadOutcome> {
-        let _guard = RawModeGuard::enter(libc::STDIN_FILENO)?;
+        let mut orig = std::mem::MaybeUninit::uninit();
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, orig.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let orig = unsafe { orig.assume_init() };
+        let mut raw = orig;
+        raw.c_iflag &= !(libc::BRKINT | libc::ICRNL | libc::INPCK | libc::ISTRIP | libc::IXON);
+        raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
+        (raw.c_cc[libc::VMIN], raw.c_cc[libc::VTIME]) = (1, 0);
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _ = io::stdout().write_all(b"\x1b[?2004h");
+        let _ = io::stdout().flush();
+        let guard = RawModeGuard(libc::STDIN_FILENO, orig);
         let stdin = io::stdin();
-        let mut stdin_lock = stdin.lock();
-        let mut stdout = io::stdout();
-        let mut buf = EditBuffer::new();
-        let mut state = RenderState::default();
-        let mut menu_state = MenuState::default();
-        let mut active_menu = self.compute_menu(&buf, &mut menu_state);
-
-        render_buffer(&mut stdout, prompt, &buf, active_menu.as_ref(), &mut state)?;
-
-        loop {
-            let Some(key) = read_key(&mut stdin_lock)? else {
-                buf.move_end();
-                render_buffer(&mut stdout, prompt, &buf, None, &mut state)?;
-                write_crlf(&mut stdout)?;
-                return Ok(ReadOutcome::Eof);
+        let (mut inp, mut out) = (stdin.lock(), io::stdout());
+        let (mut b, mut row, mut dis, mut sel) = (Buf::default(), 0usize, false, 0usize);
+        let mut prev = String::new();
+        let mut menu = self.menu(&b, dis, &mut sel, &mut prev);
+        render(&mut out, prompt, &b, menu.as_ref(), sel, &mut row)?;
+        let outcome = loop {
+            let Some(key) = read_key(&mut inp)? else {
+                break ReadOutcome::Eof;
             };
-
+            let edit = matches!(
+                key,
+                Key::Char(_)
+                    | Key::Paste(_)
+                    | Key::Ctrl(
+                        b'j' | b'h' | b'X' | b'd' | b'c' | b'W' | b't' | b'u' | b'k' | b'w'
+                    )
+            );
             match key {
-                Key::Char(ch) => {
-                    buf.insert_char(ch);
-                    menu_state.dismissed = false;
-                }
+                Key::Char(ch) => b.splice(b.cur, b.cur, ch.encode_utf8(&mut [0; 4])),
+                Key::Ctrl(b'j') => b.splice(b.cur, b.cur, "\n"),
                 Key::Paste(text) => {
-                    buf.insert_paste(&text);
-                    menu_state.dismissed = false;
-                }
-                Key::AltEnter => {
-                    buf.insert_char('\n');
-                    menu_state.dismissed = false;
-                }
-                Key::Enter => {
-                    if let Some(outcome) = self.handle_enter_key(
-                        &mut stdout,
-                        prompt,
-                        &mut buf,
-                        active_menu.as_ref(),
-                        &mut menu_state,
-                        &mut state,
-                    )? {
-                        return Ok(outcome);
+                    let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+                    let nl = norm.matches('\n').count() + 1;
+                    let lines = if norm.is_empty() { 0 } else { nl };
+                    let chars = norm.chars().count();
+                    let big = (lines >= 5 || chars >= 400) && b.next_id <= 0x18FF;
+                    if big && let Some(s) = char::from_u32(0xE000 + b.next_id) {
+                        let lbl = if lines >= 2 {
+                            format!("[+{lines} lines]")
+                        } else {
+                            format!("[+{chars} chars]")
+                        };
+                        b.next_id += 1;
+                        b.pastes.insert(s, (norm, lbl));
+                        b.splice(b.cur, b.cur, s.encode_utf8(&mut [0; 4]));
+                    } else {
+                        b.splice(b.cur, b.cur, &norm);
                     }
                 }
-                Key::Esc if active_menu.is_some() => menu_state.dismissed = true,
-                Key::Backspace => {
-                    buf.backspace();
-                    menu_state.dismissed = false;
-                }
-                Key::Delete => {
-                    buf.delete();
-                    menu_state.dismissed = false;
-                }
-                Key::CtrlD => {
-                    if buf.is_empty() {
-                        render_buffer(&mut stdout, prompt, &buf, None, &mut state)?;
-                        write_crlf(&mut stdout)?;
-                        return Ok(ReadOutcome::Eof);
+                Key::Ctrl(b'm') => match menu
+                    .as_ref()
+                    .and_then(|m| m.4.get(sel).map(|(v, _)| (m, v)))
+                {
+                    Some((m, v)) if !m.0 && (v.ends_with('/') || v != &m.3) => {
+                        accept(&mut b, m, &mut dis, &mut sel);
                     }
-                    buf.delete();
-                    menu_state.dismissed = false;
-                }
-                Key::CtrlC => {
-                    if buf.is_empty() {
-                        render_buffer(&mut stdout, prompt, &buf, None, &mut state)?;
-                        write_crlf(&mut stdout)?;
-                        return Ok(ReadOutcome::Interrupted);
+                    Some((m, v)) => {
+                        if m.0 && v != &m.3 {
+                            b.splice(m.1, m.2, v);
+                        }
+                        break ReadOutcome::Line(b.expand(&b.text, false));
                     }
-                    buf.replace("");
-                    menu_state.dismissed = false;
-                    menu_state.selected = 0;
-                }
-                Key::CtrlZ => {
-                    render_buffer(&mut stdout, prompt, &buf, None, &mut state)?;
-                    drop(_guard);
-                    unsafe {
-                        libc::raise(libc::SIGTSTP);
+                    None if b.text.ends_with('\\') => {
+                        b.text.pop();
+                        b.splice(b.len(), b.len(), "\n");
                     }
-                    // After `fg`, return to prompt loop cleanly with fresh raw mode.
+                    None => break ReadOutcome::Line(b.expand(&b.text, false)),
+                },
+                Key::Ctrl(b'E') if menu.is_some() => dis = true,
+                Key::Ctrl(b'h') if b.cur > 0 => b.splice(b.cur - 1, b.cur, ""),
+                Key::Ctrl(b'd') if b.text.is_empty() => break ReadOutcome::Eof,
+                Key::Ctrl(b'c') if b.text.is_empty() => break ReadOutcome::Interrupted,
+                Key::Ctrl(b'X' | b'd') if b.cur < b.len() => b.splice(b.cur, b.cur + 1, ""),
+                Key::Ctrl(b'c') => {
+                    b.replace("");
+                    sel = 0;
+                }
+                Key::Ctrl(b'z') => {
+                    render(&mut out, prompt, &b, None, 0, &mut row)?;
+                    drop(guard);
+                    unsafe { libc::raise(libc::SIGTSTP) };
                     return Ok(ReadOutcome::Line(String::new()));
                 }
-                Key::Left => {
-                    buf.move_left();
+                Key::Ctrl(b'b') => b.cur = b.cur.saturating_sub(1),
+                Key::Ctrl(b'f') => b.cur = (b.cur + 1).min(b.len()),
+                Key::Ctrl(b'a') => b.cur = span(&b.chars(), b.cur, |x| x == '\n').0,
+                Key::Ctrl(b'e') => b.cur = span(&b.chars(), b.cur, |x| x == '\n').1,
+                Key::Ctrl(b'L') => b.cur = word_bound(&b.chars(), b.cur, false, true),
+                Key::Ctrl(b'R') => b.cur = word_bound(&b.chars(), b.cur, true, false),
+                Key::Ctrl(c @ (b'w' | b'W')) => b.del_word(c == b'W'),
+                Key::Ctrl(b't') if b.len() >= 2 && b.cur > 0 => {
+                    let (len, mut cs) = (b.len(), b.chars());
+                    let r = b.cur.min(len - 1);
+                    cs.swap(r - 1, r);
+                    (b.text, b.cur) = (cs.into_iter().collect(), (r + 1).min(len));
                 }
-                Key::Right => {
-                    buf.move_right();
+                Key::Ctrl(c @ (b'p' | b'Z' | b'n')) if menu.is_some() => {
+                    let n = menu.as_ref().map_or(1, |m| m.4.len());
+                    sel = (sel + if c == b'n' { 1 } else { n - 1 }) % n;
                 }
-                Key::WordLeft => buf.move_word_left(),
-                Key::WordRight => buf.move_word_right(),
-                Key::DeleteNextWord => {
-                    buf.delete_next_word();
-                    menu_state.dismissed = false;
+                Key::Ctrl(c @ (b'p' | b'n')) => {
+                    let (down, cs) = (c == b'n', b.chars());
+                    let (ls, le) = span(&cs, b.cur, |x| x == '\n');
+                    if (down && le < cs.len()) || (!down && ls > 0) {
+                        let p = if down { le + 1 } else { ls - 1 };
+                        let (ts, te) = span(&cs, p, |x| x == '\n');
+                        b.cur = ts + (b.cur - ls).min(te - ts);
+                    } else {
+                        let next = match (down, self.history_idx) {
+                            (false, None) if !self.history.is_empty() => {
+                                self.draft = b.text.clone();
+                                Some(self.history.len() - 1)
+                            }
+                            (false, Some(i)) if i > 0 => Some(i - 1),
+                            (true, Some(i)) => (i + 1 < self.history.len()).then_some(i + 1),
+                            _ => continue,
+                        };
+                        self.history_idx = next;
+                        b.replace(next.map_or(&self.draft, |i| &self.history[i]));
+                        dis = true;
+                    }
                 }
-                Key::Transpose => {
-                    buf.transpose_chars();
-                    menu_state.dismissed = false;
+                Key::Ctrl(b'u') => b.splice(0, b.cur, ""),
+                Key::Ctrl(b'k') => b.text.truncate(b.byte_at(b.cur)),
+                Key::Ctrl(b'l') => {
+                    out.write_all(b"\x1b[2J\x1b[H")?;
+                    row = 0;
                 }
-                Key::Home => buf.move_line_home(),
-                Key::End => buf.move_line_end(),
-                Key::Up | Key::ShiftTab if active_menu.is_some() => {
-                    let total = active_menu.as_ref().map_or(1, |v| v.items.len());
-                    menu_state.selected = (menu_state.selected + total - 1) % total;
+                Key::Ctrl(b'i') => {
+                    if let Some(m) = &menu {
+                        accept(&mut b, m, &mut dis, &mut sel);
+                    } else if dis {
+                        dis = false;
+                        let m = self.menu(&b, false, &mut sel, &mut prev);
+                        if let Some(m) = m
+                            && m.4.len() == 1
+                        {
+                            accept(&mut b, &m, &mut dis, &mut sel);
+                        }
+                    }
                 }
-                Key::Up if !buf.move_up_line() && self.history_prev(&mut buf) => {
-                    menu_state.dismissed = true;
-                }
-                Key::Down if active_menu.is_some() => {
-                    let total = active_menu.as_ref().map_or(1, |v| v.items.len());
-                    menu_state.selected = (menu_state.selected + 1) % total;
-                }
-                Key::Down if !buf.move_down_line() && self.history_next(&mut buf) => {
-                    menu_state.dismissed = true;
-                }
-                Key::CtrlU => {
-                    buf.clear_to_start();
-                    menu_state.dismissed = false;
-                }
-                Key::CtrlK => {
-                    buf.clear_to_end();
-                    menu_state.dismissed = false;
-                }
-                Key::CtrlW => {
-                    buf.delete_prev_word();
-                    menu_state.dismissed = false;
-                }
-                Key::CtrlL => {
-                    stdout.write_all(b"\x1b[2J\x1b[H")?;
-                    state = RenderState::default();
-                }
-                Key::Tab => self.handle_tab_key(&mut buf, active_menu.as_ref(), &mut menu_state),
                 _ => {}
             }
-
-            active_menu = self.compute_menu(&buf, &mut menu_state);
-            render_buffer(&mut stdout, prompt, &buf, active_menu.as_ref(), &mut state)?;
-        }
-    }
-
-    #[cfg(unix)]
-    fn handle_enter_key(
-        &self,
-        stdout: &mut io::Stdout,
-        prompt: &str,
-        buf: &mut EditBuffer,
-        active_menu: Option<&MenuView>,
-        menu_state: &mut MenuState,
-        state: &mut RenderState,
-    ) -> io::Result<Option<ReadOutcome>> {
-        if let Some(view) = active_menu {
-            match view.kind {
-                MenuKind::Command => {
-                    if let Some(item) = view.items.get(view.selected)
-                        && item.value != view.token
-                    {
-                        buf.replace_char_range(view.token_start, view.token_end, &item.value);
-                    }
-                }
-                MenuKind::Path => {
-                    if let Some(item) = view.items.get(view.selected)
-                        && (item.value.ends_with('/') || item.value != view.token)
-                    {
-                        accept_menu_into_state(buf, view, menu_state);
-                        return Ok(None);
-                    }
-                }
+            if edit {
+                dis = false;
             }
-        } else if buf.take_trailing_continuation() {
-            return Ok(None);
-        }
-
-        buf.move_end();
-        render_buffer(stdout, prompt, buf, None, state)?;
-        write_crlf(stdout)?;
-        Ok(Some(ReadOutcome::Line(buf.expand_text())))
-    }
-
-    #[cfg(unix)]
-    fn handle_tab_key(
-        &self,
-        buf: &mut EditBuffer,
-        active_menu: Option<&MenuView>,
-        menu_state: &mut MenuState,
-    ) {
-        if let Some(view) = active_menu {
-            accept_menu_into_state(buf, view, menu_state);
-        } else if menu_state.dismissed {
-            menu_state.dismissed = false;
-            if let Some(view) = self.compute_menu(buf, menu_state)
-                && view.items.len() == 1
-            {
-                accept_menu_into_state(buf, &view, menu_state);
-            }
-        }
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn compute_menu(&self, buf: &EditBuffer, menu_state: &mut MenuState) -> Option<MenuView> {
-        if menu_state.dismissed {
-            return None;
-        }
-        let (start, end) = buf.current_word_range();
-        let token = buf.slice_chars(start, end).to_string();
-
-        if token.chars().any(|ch| buf.pastes.contains_key(&ch)) {
-            menu_state.last_filter.clear();
-            menu_state.selected = 0;
-            return None;
-        }
-
-        let (kind, items) = if !buf.as_str().contains('\n') && start == 0 && token.starts_with('/')
-        {
-            (
-                MenuKind::Command,
-                filter_command_items(&token, &self.commands),
-            )
-        } else if token.starts_with('@') {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            (MenuKind::Path, path_menu_items(&token, &cwd))
-        } else {
-            menu_state.last_filter.clear();
-            menu_state.selected = 0;
-            return None;
+            menu = self.menu(&b, dis, &mut sel, &mut prev);
+            render(&mut out, prompt, &b, menu.as_ref(), sel, &mut row)?;
         };
-
-        if items.is_empty() {
-            menu_state.last_filter = token;
-            menu_state.selected = 0;
-            return None;
-        }
-
-        if menu_state.last_filter != token {
-            menu_state.last_filter = token.clone();
-            menu_state.selected = 0;
-        } else if menu_state.selected >= items.len() {
-            menu_state.selected = 0;
-        }
-
-        Some(MenuView {
-            kind,
-            token_start: start,
-            token_end: end,
-            token,
-            items,
-            selected: menu_state.selected,
-        })
+        b.cur = b.len();
+        render(&mut out, prompt, &b, None, 0, &mut row)?;
+        out.write_all(b"\r\n")?;
+        out.flush()?;
+        Ok(outcome)
     }
 }
 
-/// UTF-8 safe editable text buffer indexed by Unicode scalar value (`char`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EditBuffer {
+#[cfg(unix)]
+#[derive(Default)]
+struct Buf {
     text: String,
-    cursor: usize,
-    pastes: HashMap<char, PasteChip>,
-    next_paste_id: u32,
+    cur: usize,
+    pastes: HashMap<char, (String, String)>,
+    next_id: u32,
 }
 
-impl EditBuffer {
-    fn new() -> Self {
-        Self {
-            text: String::new(),
-            cursor: 0,
-            pastes: HashMap::new(),
-            next_paste_id: 0,
-        }
-    }
-
-    #[cfg(test)]
-    fn from_text(text: &str) -> Self {
-        let cursor = text.chars().count();
-        Self {
-            text: text.to_string(),
-            cursor,
-            pastes: HashMap::new(),
-            next_paste_id: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        &self.text
-    }
-
-    fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-
-    fn char_len(&self) -> usize {
+#[cfg(unix)]
+impl Buf {
+    fn len(&self) -> usize {
         self.text.chars().count()
     }
-
-    fn byte_index(&self, char_idx: usize) -> usize {
-        self.text
-            .char_indices()
-            .nth(char_idx)
-            .map(|(idx, _)| idx)
-            .unwrap_or(self.text.len())
-    }
-
-    fn slice_chars(&self, start: usize, end: usize) -> &str {
-        let s = self.byte_index(start);
-        let e = self.byte_index(end);
-        &self.text[s..e]
-    }
-
-    fn insert_char(&mut self, ch: char) {
-        let idx = self.byte_index(self.cursor);
-        self.text.insert(idx, ch);
-        self.cursor += 1;
-    }
-
-    fn insert_str(&mut self, s: &str) {
-        let idx = self.byte_index(self.cursor);
-        self.text.insert_str(idx, s);
-        self.cursor += s.chars().count();
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn insert_paste(&mut self, text: &str) {
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let line_count = if normalized.is_empty() {
-            0
-        } else {
-            normalized.matches('\n').count() + 1
-        };
-        let char_count = normalized.chars().count();
-        let should_collapse =
-            line_count >= PASTE_COLLAPSE_MIN_LINES || char_count >= PASTE_COLLAPSE_MIN_CHARS;
-        if should_collapse
-            && self.next_paste_id <= PASTE_SENTINEL_MAX - PASTE_SENTINEL_BASE
-            && let Some(sentinel) = char::from_u32(PASTE_SENTINEL_BASE + self.next_paste_id)
-        {
-            let label = if line_count >= 2 {
-                format!("[+{line_count} lines]")
-            } else {
-                format!("[+{char_count} chars]")
-            };
-            self.next_paste_id += 1;
-            self.pastes.insert(
-                sentinel,
-                PasteChip {
-                    content: normalized,
-                    label,
-                },
-            );
-            self.insert_char(sentinel);
-        } else {
-            self.insert_str(&normalized);
-        }
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn expand_text(&self) -> String {
-        if self.pastes.is_empty() {
-            return self.text.clone();
-        }
-        let mut out = String::with_capacity(self.text.len());
-        for ch in self.text.chars() {
-            if let Some(chip) = self.pastes.get(&ch) {
-                out.push_str(&chip.content);
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn display_width_of(&self, slice: &str) -> usize {
-        slice
-            .chars()
-            .map(|ch| {
-                self.pastes
-                    .get(&ch)
-                    .map(|chip| chip.label.chars().count())
-                    .unwrap_or(1)
-            })
-            .sum()
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn render_line_display(&self, line: &str) -> String {
-        if self.pastes.is_empty() {
-            return line.to_string();
-        }
-        let mut out = String::with_capacity(line.len());
-        for ch in line.chars() {
-            if let Some(chip) = self.pastes.get(&ch) {
-                out.push_str("\x1b[36m");
-                out.push_str(&chip.label);
-                out.push_str("\x1b[0m");
-            } else {
-                out.push(ch);
-            }
-        }
-        out
-    }
-
     fn chars(&self) -> Vec<char> {
         self.text.chars().collect()
     }
-
-    fn drain_chars(&mut self, start_char: usize, end_char: usize) {
-        let start = self.byte_index(start_char);
-        let end = self.byte_index(end_char);
-        self.text.drain(start..end);
+    fn byte_at(&self, i: usize) -> usize {
+        let mut it = self.text.char_indices();
+        it.nth(i).map_or(self.text.len(), |(b, _)| b)
     }
-
-    fn backspace(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
+    fn splice(&mut self, s: usize, e: usize, rep: &str) {
+        let (a, b) = (self.byte_at(s), self.byte_at(e));
+        self.text.replace_range(a..b, rep);
+        self.cur = s + rep.chars().count();
+    }
+    fn del_word(&mut self, fwd: bool) {
+        let p = word_bound(&self.chars(), self.cur, fwd, true);
+        let (s, e) = if fwd { (self.cur, p) } else { (p, self.cur) };
+        self.splice(s, e, "");
+    }
+    fn expand(&self, s: &str, styled: bool) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match self.pastes.get(&c) {
+                Some((_, l)) if styled => out.push_str(&format!("\x1b[36m{l}\x1b[0m")),
+                Some((raw, _)) => out.push_str(raw),
+                None => out.push(c),
+            }
         }
-        self.drain_chars(self.cursor - 1, self.cursor);
-        self.cursor -= 1;
-        true
+        out
     }
-
-    fn delete(&mut self) -> bool {
-        if self.cursor >= self.char_len() {
-            return false;
-        }
-        self.drain_chars(self.cursor, self.cursor + 1);
-        true
+    fn width(&self, s: &str) -> usize {
+        let w = |c| self.pastes.get(&c).map_or(1, |(_, l)| l.chars().count());
+        s.chars().map(w).sum()
     }
-
-    fn move_left(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-        self.cursor -= 1;
-        true
-    }
-
-    fn move_right(&mut self) -> bool {
-        if self.cursor >= self.char_len() {
-            return false;
-        }
-        self.cursor += 1;
-        true
-    }
-
-    fn move_end(&mut self) {
-        self.cursor = self.char_len();
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn move_line_home(&mut self) {
-        let chars = self.chars();
-        self.cursor = line_bounds(&chars, self.cursor.min(chars.len())).0;
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn move_line_end(&mut self) {
-        let chars = self.chars();
-        self.cursor = line_bounds(&chars, self.cursor.min(chars.len())).1;
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn move_word_left(&mut self) {
-        let chars = self.chars();
-        self.cursor = prev_word_start(&chars, self.cursor.min(chars.len()));
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn move_word_right(&mut self) {
-        let chars = self.chars();
-        self.cursor = next_word_end(&chars, self.cursor.min(chars.len()), false);
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn delete_next_word(&mut self) -> bool {
-        let chars = self.chars();
-        let start = self.cursor.min(chars.len());
-        if start >= chars.len() {
-            return false;
-        }
-        let end = next_word_end(&chars, start, true);
-        self.drain_chars(start, end);
-        true
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn transpose_chars(&mut self) {
-        let len = self.char_len();
-        if len < 2 || self.cursor == 0 {
-            return;
-        }
-        let right = self.cursor.min(len - 1);
-        let mut chars = self.chars();
-        chars.swap(right - 1, right);
-        self.text = chars.into_iter().collect();
-        self.cursor = (right + 1).min(len);
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn move_up_line(&mut self) -> bool {
-        let chars = self.chars();
-        let pos = self.cursor.min(chars.len());
-        let (line_start, _) = line_bounds(&chars, pos);
-        if line_start == 0 {
-            return false;
-        }
-        let (prev_start, prev_end) = line_bounds(&chars, line_start - 1);
-        self.cursor = prev_start + (pos - line_start).min(prev_end - prev_start);
-        true
-    }
-
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn move_down_line(&mut self) -> bool {
-        let chars = self.chars();
-        let pos = self.cursor.min(chars.len());
-        let (line_start, line_end) = line_bounds(&chars, pos);
-        if line_end >= chars.len() {
-            return false;
-        }
-        let (next_start, next_end) = line_bounds(&chars, line_end + 1);
-        self.cursor = next_start + (pos - line_start).min(next_end - next_start);
-        true
-    }
-
-    fn clear_to_start(&mut self) {
-        self.drain_chars(0, self.cursor);
-        self.cursor = 0;
-    }
-
-    fn clear_to_end(&mut self) {
-        let start = self.byte_index(self.cursor);
-        self.text.truncate(start);
-    }
-
-    fn delete_prev_word(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-        let chars = self.chars();
-        let new_cursor = prev_word_start(&chars, self.cursor.min(chars.len()));
-        self.drain_chars(new_cursor, self.cursor);
-        self.cursor = new_cursor;
-        true
-    }
-
-    fn replace(&mut self, value: &str) {
-        self.text.clear();
-        self.text.push_str(value);
-        self.cursor = self.char_len();
+    fn replace(&mut self, v: &str) {
+        (self.text, self.cur, self.next_id) = (v.into(), v.chars().count(), 0);
         self.pastes.clear();
-        self.next_paste_id = 0;
-    }
-
-    fn current_word_range(&self) -> (usize, usize) {
-        let chars: Vec<char> = self.text.chars().collect();
-        let mut start = self.cursor.min(chars.len());
-        while start > 0 && !chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
-        let mut end = self.cursor.min(chars.len());
-        while end < chars.len() && !chars[end].is_whitespace() {
-            end += 1;
-        }
-        (start, end)
-    }
-
-    fn replace_char_range(&mut self, start_char: usize, end_char: usize, replacement: &str) {
-        let start = self.byte_index(start_char);
-        let end = self.byte_index(end_char);
-        self.text.replace_range(start..end, replacement);
-        self.cursor = start_char + replacement.chars().count();
-    }
-
-    fn take_trailing_continuation(&mut self) -> bool {
-        if !self.text.ends_with('\\') {
-            return false;
-        }
-        self.text.pop();
-        self.text.push('\n');
-        self.cursor = self.char_len();
-        true
-    }
-}
-
-#[cfg_attr(not(unix), allow(dead_code))]
-fn line_bounds(chars: &[char], pos: usize) -> (usize, usize) {
-    let mut start = pos;
-    while start > 0 && chars[start - 1] != '\n' {
-        start -= 1;
-    }
-    let mut end = pos;
-    while end < chars.len() && chars[end] != '\n' {
-        end += 1;
-    }
-    (start, end)
-}
-
-fn prev_word_start(chars: &[char], mut pos: usize) -> usize {
-    while pos > 0 && chars[pos - 1].is_whitespace() {
-        pos -= 1;
-    }
-    while pos > 0 && !chars[pos - 1].is_whitespace() {
-        pos -= 1;
-    }
-    pos
-}
-
-#[cfg_attr(not(unix), allow(dead_code))]
-fn next_word_end(chars: &[char], mut pos: usize, ws_first: bool) -> usize {
-    while pos < chars.len() && chars[pos].is_whitespace() == ws_first {
-        pos += 1;
-    }
-    while pos < chars.len() && chars[pos].is_whitespace() != ws_first {
-        pos += 1;
-    }
-    pos
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MenuKind {
-    Command,
-    Path,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MenuItem {
-    value: String,
-    description: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MenuView {
-    kind: MenuKind,
-    token_start: usize,
-    token_end: usize,
-    token: String,
-    items: Vec<MenuItem>,
-    selected: usize,
-}
-
-#[derive(Debug, Default)]
-struct MenuState {
-    dismissed: bool,
-    selected: usize,
-    last_filter: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AcceptAction {
-    ContinueDir,
-    Done,
-}
-
-fn accept_menu_item(buf: &mut EditBuffer, menu: &MenuView) -> Option<AcceptAction> {
-    let item = menu.items.get(menu.selected)?;
-    buf.replace_char_range(menu.token_start, menu.token_end, &item.value);
-    if item.value.ends_with('/') {
-        Some(AcceptAction::ContinueDir)
-    } else {
-        Some(AcceptAction::Done)
     }
 }
 
 #[cfg(unix)]
-fn accept_menu_into_state(buf: &mut EditBuffer, view: &MenuView, menu_state: &mut MenuState) {
-    if let Some(action) = accept_menu_item(buf, view) {
-        match action {
-            AcceptAction::ContinueDir => {
-                menu_state.dismissed = false;
-                menu_state.selected = 0;
-            }
-            AcceptAction::Done => {
-                menu_state.dismissed = true;
-            }
-        }
-    }
+struct Menu(bool, usize, usize, String, Vec<(String, String)>);
+
+#[cfg(unix)]
+fn span(c: &[char], p: usize, sep: fn(char) -> bool) -> (usize, usize) {
+    let s = c[..p].iter().rposition(|&x| sep(x)).map_or(0, |i| i + 1);
+    let e = c[p..].iter().position(|&x| sep(x));
+    (s, e.map_or(c.len(), |i| p + i))
 }
 
-fn menu_window(total: usize, selected: usize, max_rows: usize) -> (usize, usize) {
-    if total <= max_rows {
-        return (0, total);
-    }
-    let clamped = selected.min(total.saturating_sub(1));
-    let mut start = clamped.saturating_sub(max_rows / 2);
-    if start + max_rows > total {
-        start = total - max_rows;
-    }
-    (start, start + max_rows)
-}
-
-fn normalize_command_name(name: &str) -> String {
-    if name.starts_with('/') {
-        name.to_string()
-    } else {
-        format!("/{name}")
-    }
-}
-
-fn filter_command_items(token: &str, commands: &[CommandItem]) -> Vec<MenuItem> {
-    let query = token.to_lowercase();
-    let normalized: Vec<MenuItem> = commands
-        .iter()
-        .map(|cmd| MenuItem {
-            value: normalize_command_name(&cmd.name),
-            description: cmd.description.clone(),
-        })
-        .collect();
-
-    let mut prefix: Vec<MenuItem> = normalized
-        .iter()
-        .filter(|item| item.value.to_lowercase().starts_with(&query))
-        .cloned()
-        .collect();
-    if !prefix.is_empty() {
-        prefix.sort_by(|a, b| a.value.cmp(&b.value));
-        prefix.dedup_by(|a, b| a.value == b.value);
-        return prefix;
-    }
-
-    let query_bare = query.strip_prefix('/').unwrap_or(&query);
-    if token.len() <= 1 || query_bare.is_empty() {
-        return Vec::new();
-    }
-
-    let mut sub: Vec<(bool, MenuItem)> = normalized
-        .into_iter()
-        .filter_map(|item| {
-            let name_hit = item.value.to_lowercase().contains(query_bare);
-            let desc_hit = item.description.to_lowercase().contains(query_bare);
-            (name_hit || desc_hit).then_some((!name_hit, item))
-        })
-        .collect();
-    sub.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.value.cmp(&b.1.value)));
-    sub.dedup_by(|a, b| a.1.value == b.1.value);
-    sub.into_iter().map(|(_, item)| item).collect()
-}
-
-fn path_menu_items(token: &str, cwd: &Path) -> Vec<MenuItem> {
-    list_path_candidates(token, cwd)
-        .into_iter()
-        .map(|value| {
-            let description = if value.ends_with('/') {
-                "dir".to_string()
-            } else {
-                String::new()
-            };
-            MenuItem { value, description }
-        })
-        .collect()
-}
-
-fn list_path_candidates(token: &str, cwd: &Path) -> Vec<String> {
-    let raw = token.strip_prefix('@').unwrap_or(token);
-    let (dir_prefix, name_prefix) = match raw.rfind('/') {
-        Some(pos) => (&raw[..=pos], &raw[pos + 1..]),
-        None => ("", raw),
-    };
-
-    let search_dir = if dir_prefix.is_empty() {
-        cwd.to_path_buf()
-    } else {
-        cwd.join(dir_prefix)
-    };
-
-    let Ok(entries) = fs::read_dir(&search_dir) else {
-        return Vec::new();
-    };
-
-    let mut matches = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str == ".git" || name_str == "target" {
-            continue;
-        }
-        if !name_str.starts_with(name_prefix) {
-            continue;
-        }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        let mut candidate = format!("@{dir_prefix}{name_str}");
-        if is_dir {
-            candidate.push('/');
-        }
-        matches.push(candidate);
-    }
-
-    matches.sort();
-    matches.dedup();
-    matches
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CompletionResult {
-    None,
-    Single(String),
-    Multiple {
-        common: String,
-        candidates: Vec<String>,
-    },
-}
-
-#[cfg(test)]
-fn complete_command(token: &str, commands: &[String]) -> CompletionResult {
-    let mut matches: Vec<String> = commands
-        .iter()
-        .map(|cmd| normalize_command_name(cmd))
-        .filter(|cmd| cmd.starts_with(token))
-        .collect();
-    matches.sort();
-    matches.dedup();
-    finalize_completion(matches)
-}
-
-#[cfg(test)]
-fn complete_path(token: &str, cwd: &Path) -> CompletionResult {
-    finalize_completion(list_path_candidates(token, cwd))
-}
-
-#[cfg(test)]
-fn finalize_completion(mut matches: Vec<String>) -> CompletionResult {
-    match matches.len() {
-        0 => CompletionResult::None,
-        1 => CompletionResult::Single(matches.pop().unwrap_or_default()),
-        _ => {
-            let common = longest_common_prefix(&matches);
-            CompletionResult::Multiple {
-                common,
-                candidates: matches,
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-fn longest_common_prefix(items: &[String]) -> String {
-    let Some(first) = items.first() else {
-        return String::new();
-    };
-    let mut prefix: Vec<char> = first.chars().collect();
-    for item in &items[1..] {
-        let mut shared = 0;
-        for (a, b) in prefix.iter().zip(item.chars()) {
-            if *a == b {
-                shared += 1;
-            } else {
-                break;
-            }
-        }
-        prefix.truncate(shared);
-        if prefix.is_empty() {
-            break;
-        }
-    }
-    prefix.into_iter().collect()
-}
-
-fn trim_history(entries: &mut Vec<String>) {
-    if entries.len() > MAX_HISTORY {
-        entries.drain(0..entries.len() - MAX_HISTORY);
-    }
-}
-
-fn escape_history_entry(line: &str) -> String {
-    line.replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-}
-
-fn unescape_history_entry(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('\\') | None => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn load_history(path: &Path) -> Vec<String> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
-    for raw_line in content.lines() {
-        if raw_line.trim().is_empty() {
-            continue;
-        }
-        let decoded = unescape_history_entry(raw_line);
-        if decoded.trim().is_empty() || entries.last().map(String::as_str) == Some(decoded.as_str())
+#[cfg(unix)]
+fn word_bound(c: &[char], mut p: usize, fwd: bool, ws_first: bool) -> usize {
+    for want in [ws_first, !ws_first] {
+        while (fwd && p < c.len() && c[p].is_whitespace() == want)
+            || (!fwd && p > 0 && c[p - 1].is_whitespace() == want)
         {
-            continue;
+            p = if fwd { p + 1 } else { p - 1 };
         }
-        entries.push(decoded);
     }
-    trim_history(&mut entries);
-    entries
-}
-
-fn append_history_entry(path: &Path, line: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{}", escape_history_entry(line))
-}
-
-fn read_line_fallback(prompt: &str) -> io::Result<ReadOutcome> {
-    print!("{prompt}");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    let n = io::stdin().lock().read_line(&mut line)?;
-    if n == 0 {
-        return Ok(ReadOutcome::Eof);
-    }
-    while line.ends_with('\n') || line.ends_with('\r') {
-        line.pop();
-    }
-    Ok(ReadOutcome::Line(line))
+    p
 }
 
 #[cfg(unix)]
-#[derive(Debug, Default)]
-struct RenderState {
-    cursor_row: usize,
-}
-
-#[cfg(unix)]
-fn visible_width(text: &str) -> usize {
-    let mut width = 0;
-    let mut in_escape = false;
-    for ch in text.chars() {
-        if in_escape {
-            if ch.is_ascii_alphabetic() {
-                in_escape = false;
-            }
-            continue;
+fn accept(b: &mut Buf, m: &Menu, dis: &mut bool, sel: &mut usize) {
+    if let Some((val, _)) = m.4.get(*sel) {
+        b.splice(m.1, m.2, val);
+        *dis = !val.ends_with('/');
+        if !*dis {
+            *sel = 0;
         }
-        if ch == '\x1b' {
-            in_escape = true;
-            continue;
-        }
-        width += 1;
-    }
-    width
-}
-
-#[cfg(unix)]
-fn write_crlf(stdout: &mut io::Stdout) -> io::Result<()> {
-    stdout.write_all(b"\r\n")?;
-    stdout.flush()
-}
-
-#[cfg(unix)]
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
-}
-
-#[cfg(unix)]
-fn terminal_cols() -> usize {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
-    if rc == 0 && ws.ws_col > 0 {
-        (ws.ws_col as usize).max(20)
-    } else {
-        80
     }
 }
 
 #[cfg(unix)]
-fn format_menu_row(item: &MenuItem, selected: bool, max_width: usize) -> String {
-    let content_budget = max_width.saturating_sub(4);
-    let marker = if selected { "  \x1b[36;1m▸ " } else { "    " };
-    let reset = if selected { "\x1b[0m" } else { "" };
-
-    if item.description.is_empty() || content_budget <= MENU_NAME_WIDTH + 4 {
-        let name = truncate_chars(&item.value, content_budget);
-        return format!("{marker}{name}{reset}");
+fn trunc(text: &str, max: usize) -> String {
+    match max {
+        0 => String::new(),
+        _ if text.chars().count() <= max => text.into(),
+        1 => "…".into(),
+        _ => format!("{}…", text.chars().take(max - 1).collect::<String>()),
     }
-
-    let name_col = item
-        .value
-        .chars()
-        .count()
-        .clamp(MENU_NAME_WIDTH, 40)
-        .min(content_budget.saturating_sub(2));
-    let desc_budget = content_budget.saturating_sub(name_col + 1);
-    let name = format!(
-        "{:<width$}",
-        truncate_chars(&item.value, name_col),
-        width = name_col
-    );
-    let desc = truncate_chars(&item.description, desc_budget);
-    format!("{marker}{name}{reset} \x1b[90m{desc}\x1b[0m")
 }
 
 #[cfg(unix)]
-fn render_menu(stdout: &mut io::Stdout, menu: &MenuView, cols: usize) -> io::Result<usize> {
-    if menu.items.is_empty() {
-        return Ok(0);
-    }
-    let max_width = cols.saturating_sub(2).min(MAX_MENU_LINE_WIDTH);
-    let (win_start, win_end) = menu_window(menu.items.len(), menu.selected, MAX_MENU_ROWS);
-    for (offset, item) in menu.items[win_start..win_end].iter().enumerate() {
-        let row = format_menu_row(item, win_start + offset == menu.selected, max_width);
-        write!(stdout, "\r\n{row}")?;
-    }
-    let footer = format!(
-        "↑/↓ navigate · Tab complete · Enter run · Esc close  ({}/{})",
-        menu.selected + 1,
-        menu.items.len()
-    );
-    let footer = truncate_chars(&footer, max_width.saturating_sub(2));
-    write!(stdout, "\r\n  \x1b[90m{footer}\x1b[0m")?;
-    Ok((win_end - win_start) + 1)
-}
-
-#[cfg(unix)]
-fn render_buffer(
-    stdout: &mut io::Stdout,
+fn render(
+    out: &mut io::Stdout,
     prompt: &str,
-    buf: &EditBuffer,
-    menu: Option<&MenuView>,
-    state: &mut RenderState,
+    b: &Buf,
+    menu: Option<&Menu>,
+    sel: usize,
+    row: &mut usize,
 ) -> io::Result<()> {
-    let cols = terminal_cols();
-    if state.cursor_row > 0 {
-        write!(stdout, "\x1b[{}A", state.cursor_row)?;
+    const MARKS: [(&str, &str); 2] = [("    ", ""), ("  \x1b[36;1m▸ ", "\x1b[0m")];
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    let c = (ws.ws_col as usize).max(20);
+    let cols = if ok && ws.ws_col > 0 { c } else { 80 };
+    if *row > 0 {
+        write!(out, "\x1b[{}A", *row)?;
     }
-    stdout.write_all(b"\r\x1b[J")?;
-
-    let cursor_byte = buf.byte_index(buf.cursor);
-    let prompt_w = visible_width(prompt);
-    let cont_w = CONTINUATION_PROMPT.chars().count();
-    let (mut total_rows, mut cursor_row, mut cursor_col, mut byte_pos) = (0, 0, 0, 0);
-
-    for (i, part) in buf.as_str().split('\n').enumerate() {
-        let prefix_w = if i == 0 {
-            stdout.write_all(prompt.as_bytes())?;
-            prompt_w
-        } else {
-            stdout.write_all(b"\r\n")?;
-            stdout.write_all(CONTINUATION_PROMPT.as_bytes())?;
-            cont_w
+    out.write_all(b"\r\x1b[J")?;
+    let (pw0, _) = prompt.chars().fold((0, false), |(w, e), c| match (e, c) {
+        (true, _) => (w, !c.is_ascii_alphabetic()),
+        (false, '\x1b') => (w, true),
+        _ => (w + 1, false),
+    });
+    let cbyte = b.byte_at(b.cur);
+    let (mut total, mut crow, mut ccol, mut bpos) = (0, 0, 0, 0);
+    for (i, part) in b.text.split('\n').enumerate() {
+        let (pfx, pw) = match i {
+            0 => (prompt, pw0),
+            _ => ("\r\n  ", 2),
         };
-        stdout.write_all(buf.render_line_display(part).as_bytes())?;
-
-        let line_w = prefix_w + buf.display_width_of(part);
-        let line_rows = if line_w == 0 {
-            1
-        } else {
-            line_w.div_ceil(cols)
-        };
-        let part_end = byte_pos + part.len();
-        if cursor_byte >= byte_pos && cursor_byte <= part_end {
-            let c_off = prefix_w + buf.display_width_of(&buf.text[byte_pos..cursor_byte]);
-            if c_off == line_w && line_w > 0 && line_w.is_multiple_of(cols) {
-                cursor_row = total_rows + line_rows - 1;
-                cursor_col = cols - 1;
+        out.write_all(pfx.as_bytes())?;
+        out.write_all(b.expand(part, true).as_bytes())?;
+        let (lw, pend) = (pw + b.width(part), bpos + part.len());
+        let lrows = lw.div_ceil(cols).max(1);
+        if cbyte >= bpos && cbyte <= pend {
+            let off = pw + b.width(&b.text[bpos..cbyte]);
+            (crow, ccol) = if off == lw && lw > 0 && lw % cols == 0 {
+                (total + lrows - 1, cols - 1)
             } else {
-                cursor_row = total_rows + c_off / cols;
-                cursor_col = c_off % cols;
+                (total + off / cols, off % cols)
+            };
+        }
+        (total, bpos) = (total + lrows, pend + 1);
+    }
+    let mut mr = 0;
+    if let Some(m) = menu {
+        let (tot, max_w) = (m.4.len(), cols.saturating_sub(2).min(76));
+        let top = sel.min(tot - 1).saturating_sub(4);
+        let ws = top.min(tot.saturating_sub(8));
+        let (we, budget) = ((ws + 8).min(tot), max_w.saturating_sub(4));
+        for (off, (val, desc)) in m.4[ws..we].iter().enumerate() {
+            let (mark, rst) = MARKS[usize::from(ws + off == sel)];
+            if desc.is_empty() || budget <= 20 {
+                let v = trunc(val, budget);
+                write!(out, "\r\n{mark}{v}{rst}")?;
+            } else {
+                let nc = val.chars().count().clamp(16, 40);
+                let nc = nc.min(budget.saturating_sub(2));
+                let name = trunc(val, nc);
+                let d = trunc(desc, budget.saturating_sub(nc + 1));
+                write!(out, "\r\n{mark}{name:<nc$}{rst} \x1b[90m{d}\x1b[0m")?;
             }
         }
-        total_rows += line_rows;
-        byte_pos = part_end + 1;
+        let idx = sel + 1;
+        let f = format!("↑/↓ navigate · Tab complete · Enter run · Esc close  ({idx}/{tot})");
+        let f = trunc(&f, max_w.saturating_sub(2));
+        write!(out, "\r\n  \x1b[90m{f}\x1b[0m")?;
+        mr = we - ws + 1;
     }
-
-    let extra_rows = match menu {
-        Some(view) => render_menu(stdout, view, cols)?,
-        None => 0,
-    };
-
-    let rows_from_bottom = total_rows.saturating_sub(1 + cursor_row) + extra_rows;
-    if rows_from_bottom > 0 {
-        write!(stdout, "\x1b[{}A", rows_from_bottom)?;
+    let up = total.saturating_sub(1 + crow) + mr;
+    if up > 0 {
+        write!(out, "\x1b[{up}A")?;
     }
-    stdout.write_all(b"\r")?;
-    if cursor_col > 0 {
-        write!(stdout, "\x1b[{}C", cursor_col)?;
+    out.write_all(b"\r")?;
+    if ccol > 0 {
+        write!(out, "\x1b[{ccol}C")?;
     }
-    stdout.flush()?;
-
-    state.cursor_row = cursor_row;
+    out.flush()?;
+    *row = crow;
     Ok(())
 }
 
 #[cfg(unix)]
-#[derive(Debug, PartialEq, Eq)]
 enum Key {
     Char(char),
     Paste(String),
-    Enter,
-    AltEnter,
-    Esc,
-    Backspace,
-    Delete,
-    DeleteNextWord,
-    Tab,
-    ShiftTab,
-    Left,
-    Right,
-    WordLeft,
-    WordRight,
-    Up,
-    Down,
-    Home,
-    End,
-    Transpose,
-    CtrlC,
-    CtrlD,
-    CtrlK,
-    CtrlL,
-    CtrlU,
-    CtrlW,
-    CtrlZ,
-    Unknown,
+    Ctrl(u8),
 }
 
 #[cfg(unix)]
-struct RawModeGuard {
-    fd: libc::c_int,
-    original: libc::termios,
-}
-
-#[cfg(unix)]
-impl RawModeGuard {
-    fn enter(fd: libc::c_int) -> io::Result<Self> {
-        let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
-        if unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let original = unsafe { original.assume_init() };
-        let mut raw = original;
-        raw.c_iflag &= !(libc::BRKINT | libc::ICRNL | libc::INPCK | libc::ISTRIP | libc::IXON);
-        raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-
-        if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        let mut stdout = io::stdout();
-        let _ = stdout.write_all(BRACKETED_PASTE_ENABLE.as_bytes());
-        let _ = stdout.flush();
-
-        Ok(Self { fd, original })
-    }
-}
+struct RawModeGuard(libc::c_int, libc::termios);
 
 #[cfg(unix)]
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        let mut stdout = io::stdout();
-        let _ = stdout.write_all(BRACKETED_PASTE_DISABLE.as_bytes());
-        let _ = stdout.flush();
-        unsafe {
-            libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.original);
-        }
+        let _ = io::stdout().write_all(b"\x1b[?2004l");
+        let _ = io::stdout().flush();
+        unsafe { libc::tcsetattr(self.0, libc::TCSAFLUSH, &self.1) };
     }
 }
 
 #[cfg(unix)]
-fn read_byte(reader: &mut io::StdinLock<'_>) -> io::Result<Option<u8>> {
-    let mut byte = [0u8; 1];
-    match reader.read(&mut byte)? {
-        0 => Ok(None),
-        _ => Ok(Some(byte[0])),
-    }
+fn read_byte(r: &mut io::StdinLock<'_>) -> io::Result<Option<u8>> {
+    let mut b = [0u8; 1];
+    Ok((r.read(&mut b)? > 0).then_some(b[0]))
 }
 
 #[cfg(unix)]
-fn has_pending_byte(timeout_ms: libc::c_int) -> bool {
-    let mut pfd = libc::pollfd {
-        fd: libc::STDIN_FILENO,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-    rc > 0 && (pfd.revents & libc::POLLIN) != 0
-}
-
-#[cfg(unix)]
-fn read_key(reader: &mut io::StdinLock<'_>) -> io::Result<Option<Key>> {
-    let Some(b) = read_byte(reader)? else {
+fn read_key(r: &mut io::StdinLock<'_>) -> io::Result<Option<Key>> {
+    let Some(b) = read_byte(r)? else {
         return Ok(None);
     };
-
-    let key = match b {
-        0x01 => Key::Home,
-        0x02 => Key::Left,
-        0x03 => Key::CtrlC,
-        0x04 => Key::CtrlD,
-        0x05 => Key::End,
-        0x06 => Key::Right,
-        0x08 | 0x7f => Key::Backspace,
-        0x09 => Key::Tab,
-        0x0a => Key::AltEnter,
-        0x0b => Key::CtrlK,
-        0x0c => Key::CtrlL,
-        0x0d => Key::Enter,
-        0x0e => Key::Down,
-        0x10 => Key::Up,
-        0x14 => Key::Transpose,
-        0x15 => Key::CtrlU,
-        0x17 => Key::CtrlW,
-        0x1a => Key::CtrlZ,
-        0x1b => read_escape_sequence(reader)?,
+    let k = match b {
+        0x01..=0x1a => Key::Ctrl(b + 0x60),
+        0x7f => Key::Ctrl(b'h'),
         0x20..=0x7e => Key::Char(b as char),
-        0xc0..=0xff => read_utf8_char(reader, b)?,
-        _ => Key::Unknown,
-    };
-    Ok(Some(key))
-}
-
-#[cfg(unix)]
-fn read_utf8_char(reader: &mut io::StdinLock<'_>, first: u8) -> io::Result<Key> {
-    let width = match first {
-        0xc0..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf7 => 4,
-        _ => return Ok(Key::Unknown),
-    };
-    let mut bytes = [first, 0, 0, 0];
-    for slot in &mut bytes[1..width] {
-        let Some(next) = read_byte(reader)? else {
-            return Ok(Key::Unknown);
-        };
-        *slot = next;
-    }
-    Ok(std::str::from_utf8(&bytes[..width])
-        .ok()
-        .and_then(|s| s.chars().next())
-        .map_or(Key::Unknown, Key::Char))
-}
-
-#[cfg(unix)]
-fn read_escape_sequence(reader: &mut io::StdinLock<'_>) -> io::Result<Key> {
-    if !has_pending_byte(20) {
-        return Ok(Key::Esc);
-    }
-    let Some(next) = read_byte(reader)? else {
-        return Ok(Key::Esc);
-    };
-    match next {
-        b'\r' | b'\n' => Ok(Key::AltEnter),
-        0x7f | 0x08 => Ok(Key::CtrlW),
-        b'b' | b'B' => Ok(Key::WordLeft),
-        b'f' | b'F' => Ok(Key::WordRight),
-        b'd' | b'D' => Ok(Key::DeleteNextWord),
-        b'[' => read_csi_sequence(reader),
-        b'O' => read_ss3_sequence(reader),
-        _ => Ok(Key::Unknown),
-    }
-}
-
-#[cfg(unix)]
-fn read_csi_sequence(reader: &mut io::StdinLock<'_>) -> io::Result<Key> {
-    let mut seq = Vec::new();
-    while seq.len() < 16 {
-        let Some(b) = read_byte(reader)? else {
-            return Ok(Key::Unknown);
-        };
-        seq.push(b);
-        if (0x40..=0x7e).contains(&b) {
-            break;
+        0xc0..=0xf7 => {
+            let w = 2 + usize::from(b >= 0xe0) + usize::from(b >= 0xf0);
+            let mut bytes = [b, 0, 0, 0];
+            if r.read_exact(&mut bytes[1..w]).is_err() {
+                return Ok(Some(Key::Ctrl(0)));
+            }
+            let s = std::str::from_utf8(&bytes[..w]).ok();
+            s.and_then(|x| x.chars().next())
+                .map_or(Key::Ctrl(0), Key::Char)
         }
-    }
-
-    if seq == PASTE_START {
-        return read_bracketed_paste(reader);
-    }
-
-    let key = match seq.as_slice() {
-        b"A" => Key::Up,
-        b"B" => Key::Down,
-        b"C" => Key::Right,
-        b"D" => Key::Left,
-        b"Z" => Key::ShiftTab,
-        b"H" | b"1~" | b"7~" => Key::Home,
-        b"F" | b"4~" | b"8~" => Key::End,
-        b"3~" => Key::Delete,
-        b"1;5D" | b"5D" | b"1;3D" | b"3D" => Key::WordLeft,
-        b"1;5C" | b"5C" | b"1;3C" | b"3C" => Key::WordRight,
-        b"3;5~" | b"3;3~" => Key::DeleteNextWord,
-        b"127;5u" | b"8;5u" | b"127;3u" => Key::CtrlW,
-        b"13;2u" | b"13;3u" | b"27;2;13~" => Key::AltEnter,
-        b"99;5u" => Key::CtrlC,
-        b"100;5u" => Key::CtrlD,
-        b"119;5u" => Key::CtrlW,
-        b"117;5u" => Key::CtrlU,
-        b"107;5u" => Key::CtrlK,
-        b"108;5u" => Key::CtrlL,
-        b"122;5u" => Key::CtrlZ,
-        _ => Key::Unknown,
-    };
-    Ok(key)
-}
-
-#[cfg(unix)]
-fn read_ss3_sequence(reader: &mut io::StdinLock<'_>) -> io::Result<Key> {
-    let Some(b) = read_byte(reader)? else {
-        return Ok(Key::Unknown);
-    };
-    let key = match b {
-        b'A' => Key::Up,
-        b'B' => Key::Down,
-        b'C' => Key::Right,
-        b'D' => Key::Left,
-        b'H' => Key::Home,
-        b'F' => Key::End,
-        _ => Key::Unknown,
-    };
-    Ok(key)
-}
-
-#[cfg(unix)]
-fn read_bracketed_paste(reader: &mut io::StdinLock<'_>) -> io::Result<Key> {
-    let mut buf = Vec::new();
-    while let Some(b) = read_byte(reader)? {
-        buf.push(b);
-        if buf.ends_with(PASTE_END) {
-            buf.truncate(buf.len() - PASTE_END.len());
-            break;
+        0x1b => {
+            let mut pfd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+            if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+                return Ok(Some(Key::Ctrl(b'E')));
+            }
+            let mut seq = Vec::new();
+            match read_byte(r)? {
+                None => return Ok(Some(Key::Ctrl(b'E'))),
+                Some(b'\r' | b'\n') => return Ok(Some(Key::Ctrl(b'j'))),
+                Some(0x7f | 0x08) => return Ok(Some(Key::Ctrl(b'w'))),
+                Some(b'b' | b'B') => return Ok(Some(Key::Ctrl(b'L'))),
+                Some(b'f' | b'F') => return Ok(Some(Key::Ctrl(b'R'))),
+                Some(b'd' | b'D') => return Ok(Some(Key::Ctrl(b'W'))),
+                Some(b'O') => seq.extend(read_byte(r)?),
+                Some(b'[') => {
+                    while seq.len() < 16
+                        && let Some(c) = read_byte(r)?
+                    {
+                        seq.push(c);
+                        if (0x40..=0x7e).contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                _ => return Ok(Some(Key::Ctrl(0))),
+            }
+            if seq == b"200~" {
+                let mut buf = Vec::new();
+                while let Some(c) = read_byte(r)? {
+                    buf.push(c);
+                    if buf.ends_with(b"\x1b[201~") {
+                        buf.truncate(buf.len() - 6);
+                        break;
+                    }
+                }
+                return Ok(Some(Key::Paste(String::from_utf8_lossy(&buf).into_owned())));
+            }
+            let hit = CSI.split(' ').find_map(|p| {
+                let (k, v) = p.split_once(':')?;
+                (k.as_bytes() == seq.as_slice()).then(|| v.as_bytes()[0])
+            });
+            Key::Ctrl(hit.unwrap_or(0))
         }
-    }
-    let normalized = String::from_utf8_lossy(&buf)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    Ok(Key::Paste(normalized))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn utf8_cursor_insert_delete_and_word_delete() {
-        let mut buf = EditBuffer::new();
-        buf.insert_str("héllo 🚀");
-        assert_eq!(buf.char_len(), 7);
-        assert_eq!(buf.cursor, 7);
-
-        buf.move_left();
-        buf.insert_char('!');
-        assert_eq!(buf.as_str(), "héllo !🚀");
-
-        buf.backspace();
-        assert_eq!(buf.as_str(), "héllo 🚀");
-
-        buf.delete();
-        assert_eq!(buf.as_str(), "héllo ");
-
-        buf.insert_str("wörld");
-        assert_eq!(buf.as_str(), "héllo wörld");
-        assert!(buf.delete_prev_word());
-        assert_eq!(buf.as_str(), "héllo ");
-        assert!(buf.delete_prev_word());
-        assert_eq!(buf.as_str(), "");
-    }
-
-    #[test]
-    fn command_tab_completion_single_and_common_prefix() {
-        let cmds = vec![
-            "/help".to_string(),
-            "/history".to_string(),
-            "/clear".to_string(),
-        ];
-
-        assert_eq!(
-            complete_command("/c", &cmds),
-            CompletionResult::Single("/clear".to_string())
-        );
-        assert_eq!(
-            complete_command("/h", &cmds),
-            CompletionResult::Multiple {
-                common: "/h".to_string(),
-                candidates: vec!["/help".to_string(), "/history".to_string()],
-            }
-        );
-
-        let more_cmds = vec!["/models".to_string(), "/model".to_string()];
-        assert_eq!(
-            complete_command("/mo", &more_cmds),
-            CompletionResult::Multiple {
-                common: "/model".to_string(),
-                candidates: vec!["/model".to_string(), "/models".to_string()],
-            }
-        );
-    }
-
-    #[test]
-    fn path_tab_completion_in_tempdir_ignores_git_and_target() {
-        let dir = TempDir::new().expect("tempdir");
-        fs::create_dir_all(dir.path().join(".git")).expect(".git");
-        fs::create_dir_all(dir.path().join("target")).expect("target");
-        fs::create_dir_all(dir.path().join("src")).expect("src");
-        fs::write(dir.path().join("src/main.rs"), "").expect("main.rs");
-        fs::write(dir.path().join("src/mod.rs"), "").expect("mod.rs");
-
-        assert_eq!(
-            complete_path("@", dir.path()),
-            CompletionResult::Single("@src/".to_string())
-        );
-        assert_eq!(
-            complete_path("@src/m", dir.path()),
-            CompletionResult::Multiple {
-                common: "@src/m".to_string(),
-                candidates: vec!["@src/main.rs".to_string(), "@src/mod.rs".to_string()],
-            }
-        );
-        assert_eq!(
-            complete_path("@src/ma", dir.path()),
-            CompletionResult::Single("@src/main.rs".to_string())
-        );
-    }
-
-    #[test]
-    fn history_navigation_and_persistence_roundtrip() {
-        let dir = TempDir::new().expect("tempdir");
-        let hist_path = dir.path().join("nested").join("history.txt");
-
-        let mut editor = LineEditor::new(Some(hist_path.clone()), Vec::new());
-        editor.add_history("first");
-        editor.add_history("first"); // consecutive duplicate ignored
-        editor.add_history("   "); // blank ignored
-        editor.add_history("line1\nline2\\end");
-
-        let mut reloaded = LineEditor::new(Some(hist_path), Vec::new());
-        let mut buf = EditBuffer::from_text("draft text");
-
-        assert!(reloaded.history_prev(&mut buf));
-        assert_eq!(buf.as_str(), "line1\nline2\\end");
-
-        assert!(reloaded.history_prev(&mut buf));
-        assert_eq!(buf.as_str(), "first");
-
-        assert!(!reloaded.history_prev(&mut buf));
-
-        assert!(reloaded.history_next(&mut buf));
-        assert_eq!(buf.as_str(), "line1\nline2\\end");
-
-        assert!(reloaded.history_next(&mut buf));
-        assert_eq!(buf.as_str(), "draft text");
-
-        assert!(!reloaded.history_next(&mut buf));
-    }
-
-    #[test]
-    fn continuation_replaces_trailing_backslash_with_newline() {
-        let mut buf = EditBuffer::from_text("echo hello \\");
-        assert!(buf.take_trailing_continuation());
-        assert_eq!(buf.as_str(), "echo hello \n");
-        assert!(!buf.take_trailing_continuation());
-    }
-
-    #[test]
-    fn command_item_prefix_and_substring_filtering() {
-        let cmds = vec![
-            CommandItem {
-                name: "/providers".to_string(),
-                description: "List configured API providers".to_string(),
-            },
-            CommandItem {
-                name: "model".to_string(),
-                description: "Switch active model".to_string(),
-            },
-            CommandItem {
-                name: "/help".to_string(),
-                description: "Show command reference".to_string(),
-            },
-            CommandItem {
-                name: "/clear".to_string(),
-                description: "Reset conversation history".to_string(),
-            },
-            CommandItem {
-                name: "/models".to_string(),
-                description: "Browse available models".to_string(),
-            },
-        ];
-
-        // Case-insensitive prefix match, sorted alphabetically.
-        let prefix = filter_command_items("/MO", &cmds);
-        let values: Vec<&str> = prefix.iter().map(|i| i.value.as_str()).collect();
-        assert_eq!(values, vec!["/model", "/models"]);
-
-        // Bare `/` returns all commands sorted alphabetically with normalized leading `/`.
-        let all = filter_command_items("/", &cmds);
-        let all_values: Vec<&str> = all.iter().map(|i| i.value.as_str()).collect();
-        assert_eq!(
-            all_values,
-            vec!["/clear", "/help", "/model", "/models", "/providers"]
-        );
-
-        // Zero prefix matches with len > 1 falls back to substring on name then description.
-        let sub_name = filter_command_items("/vid", &cmds);
-        let sub_name_values: Vec<&str> = sub_name.iter().map(|i| i.value.as_str()).collect();
-        assert_eq!(sub_name_values, vec!["/providers"]);
-
-        let sub_desc = filter_command_items("/api", &cmds);
-        let sub_desc_values: Vec<&str> = sub_desc.iter().map(|i| i.value.as_str()).collect();
-        assert_eq!(sub_desc_values, vec!["/providers"]);
-
-        // Name matches appear before description-only matches.
-        let mut cmds_with_hist = cmds.clone();
-        cmds_with_hist.push(CommandItem {
-            name: "/history".to_string(),
-            description: "Show recent prompts".to_string(),
-        });
-        let mixed = filter_command_items("/ist", &cmds_with_hist);
-        let mixed_values: Vec<&str> = mixed.iter().map(|i| i.value.as_str()).collect();
-        assert_eq!(mixed_values, vec!["/history", "/clear", "/providers"]);
-    }
-
-    #[test]
-    fn menu_window_sliding_selection() {
-        assert_eq!(menu_window(0, 0, 8), (0, 0));
-        assert_eq!(menu_window(5, 3, 8), (0, 5));
-        assert_eq!(menu_window(12, 0, 8), (0, 8));
-        assert_eq!(menu_window(12, 4, 8), (0, 8));
-        assert_eq!(menu_window(12, 5, 8), (1, 9));
-        assert_eq!(menu_window(12, 11, 8), (4, 12));
-        assert_eq!(menu_window(12, 99, 8), (4, 12));
-    }
-
-    #[test]
-    fn accept_menu_item_slash_command_vs_directory_path() {
-        let mut buf = EditBuffer::from_text("/pro");
-        let cmd_menu = MenuView {
-            kind: MenuKind::Command,
-            token_start: 0,
-            token_end: 4,
-            token: "/pro".to_string(),
-            items: vec![MenuItem {
-                value: "/providers".to_string(),
-                description: "List providers".to_string(),
-            }],
-            selected: 0,
-        };
-        assert_eq!(
-            accept_menu_item(&mut buf, &cmd_menu),
-            Some(AcceptAction::Done)
-        );
-        assert_eq!(buf.as_str(), "/providers");
-
-        let mut path_buf = EditBuffer::from_text("read @s");
-        let dir_menu = MenuView {
-            kind: MenuKind::Path,
-            token_start: 5,
-            token_end: 7,
-            token: "@s".to_string(),
-            items: vec![
-                MenuItem {
-                    value: "@src/".to_string(),
-                    description: "dir".to_string(),
-                },
-                MenuItem {
-                    value: "@src/main.rs".to_string(),
-                    description: String::new(),
-                },
-            ],
-            selected: 0,
-        };
-        assert_eq!(
-            accept_menu_item(&mut path_buf, &dir_menu),
-            Some(AcceptAction::ContinueDir)
-        );
-        assert_eq!(path_buf.as_str(), "read @src/");
-
-        let mut file_buf = EditBuffer::from_text("read @src/m");
-        let file_menu = MenuView {
-            kind: MenuKind::Path,
-            token_start: 5,
-            token_end: 11,
-            token: "@src/m".to_string(),
-            items: vec![MenuItem {
-                value: "@src/main.rs".to_string(),
-                description: String::new(),
-            }],
-            selected: 0,
-        };
-        assert_eq!(
-            accept_menu_item(&mut file_buf, &file_menu),
-            Some(AcceptAction::Done)
-        );
-        assert_eq!(file_buf.as_str(), "read @src/main.rs");
-    }
-
-    #[test]
-    fn compute_menu_suppresses_slash_on_multiline_and_tracks_selection() {
-        let mut editor = LineEditor::with_command_items(
-            None,
-            vec![
-                CommandItem {
-                    name: "/help".to_string(),
-                    description: "Help".to_string(),
-                },
-                CommandItem {
-                    name: "/history".to_string(),
-                    description: "History".to_string(),
-                },
-            ],
-        );
-        let mut menu_state = MenuState::default();
-
-        let single = EditBuffer::from_text("/h");
-        let view = editor.compute_menu(&single, &mut menu_state).expect("menu");
-        assert_eq!(view.kind, MenuKind::Command);
-        assert_eq!(view.items.len(), 2);
-        assert_eq!(view.selected, 0);
-
-        menu_state.selected = 1;
-        let view = editor.compute_menu(&single, &mut menu_state).expect("menu");
-        assert_eq!(view.selected, 1);
-
-        let narrower = EditBuffer::from_text("/hi");
-        let view = editor
-            .compute_menu(&narrower, &mut menu_state)
-            .expect("menu");
-        assert_eq!(view.selected, 0);
-        assert_eq!(view.items[0].value, "/history");
-
-        let multiline = EditBuffer::from_text("/h\nsecond");
-        assert!(editor.compute_menu(&multiline, &mut menu_state).is_none());
-
-        editor.set_command_items(vec![CommandItem {
-            name: "/clear".to_string(),
-            description: "Clear".to_string(),
-        }]);
-        let clear_buf = EditBuffer::from_text("/c");
-        let view = editor
-            .compute_menu(&clear_buf, &mut menu_state)
-            .expect("menu");
-        assert_eq!(view.items[0].value, "/clear");
-    }
-
-    #[test]
-    fn large_paste_collapses_to_chip_and_expands_on_submit() {
-        let fifty_lines = (1..=50)
-            .map(|i| format!("line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut buf = EditBuffer::new();
-        buf.insert_str("before ");
-        buf.insert_paste(&fifty_lines);
-        buf.insert_str(" after");
-
-        assert_eq!(buf.pastes.len(), 1);
-        assert_eq!(buf.char_len(), "before ".len() + 1 + " after".len());
-        assert_eq!(
-            buf.render_line_display(buf.as_str()),
-            "before \x1b[36m[+50 lines]\x1b[0m after"
-        );
-        assert_eq!(buf.expand_text(), format!("before {fifty_lines} after"));
-
-        let long_line = "a".repeat(500);
-        let mut char_buf = EditBuffer::new();
-        char_buf.insert_paste(&long_line);
-
-        assert_eq!(char_buf.pastes.len(), 1);
-        assert_eq!(char_buf.char_len(), 1);
-        assert_eq!(
-            char_buf.render_line_display(char_buf.as_str()),
-            "\x1b[36m[+500 chars]\x1b[0m"
-        );
-        assert_eq!(char_buf.expand_text(), long_line);
-
-        char_buf.replace("history entry");
-        assert!(char_buf.pastes.is_empty());
-        assert_eq!(char_buf.next_paste_id, 0);
-        assert_eq!(char_buf.expand_text(), "history entry");
-    }
-
-    #[test]
-    fn small_paste_stays_inline() {
-        let mut buf = EditBuffer::new();
-        buf.insert_paste("first\r\nsecond\r");
-
-        assert!(buf.pastes.is_empty());
-        assert_eq!(buf.as_str(), "first\nsecond\n");
-        assert_eq!(buf.expand_text(), "first\nsecond\n");
-        assert_eq!(buf.render_line_display(buf.as_str()), "first\nsecond\n");
-    }
-
-    #[test]
-    fn backspace_and_delete_remove_entire_paste_chip_atomically() {
-        let fifty_lines = (1..=50)
-            .map(|i| format!("row {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut buf = EditBuffer::new();
-        buf.insert_str("a");
-        buf.insert_paste(&fifty_lines);
-        buf.insert_str("b");
-
-        assert_eq!(buf.char_len(), 3);
-        assert_eq!(buf.cursor, 3);
-
-        // Move left over 'b', then one left jumps the entire chip.
-        assert!(buf.move_left());
-        assert_eq!(buf.cursor, 2);
-        assert!(buf.move_left());
-        assert_eq!(buf.cursor, 1);
-
-        // One right jumps back across the entire chip.
-        assert!(buf.move_right());
-        assert_eq!(buf.cursor, 2);
-
-        // One backspace deletes the entire 50-line chip.
-        assert!(buf.backspace());
-        assert_eq!(buf.as_str(), "ab");
-        assert_eq!(buf.expand_text(), "ab");
-        assert_eq!(buf.cursor, 1);
-
-        // Re-insert chip at cursor 1, step left before it, and delete atomically.
-        buf.insert_paste(&fifty_lines);
-        assert_eq!(buf.cursor, 2);
-        assert!(buf.move_left());
-        assert_eq!(buf.cursor, 1);
-        assert!(buf.delete());
-        assert_eq!(buf.as_str(), "ab");
-        assert_eq!(buf.expand_text(), "ab");
-    }
-
-    #[test]
-    fn multiple_paste_chips_and_display_width() {
-        let ten_lines = (1..=10)
-            .map(|i| format!("L{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let long_line = "x".repeat(450);
-
-        let mut buf = EditBuffer::new();
-        buf.insert_str("hi ");
-        buf.insert_paste(&ten_lines);
-        buf.insert_str(" + ");
-        buf.insert_paste(&long_line);
-
-        let chip1_width = "[+10 lines]".chars().count();
-        let chip2_width = "[+450 chars]".chars().count();
-        assert_eq!(
-            buf.display_width_of(buf.as_str()),
-            "hi ".len() + chip1_width + " + ".len() + chip2_width
-        );
-        assert_eq!(
-            buf.display_width_of(buf.slice_chars(0, 4)),
-            "hi ".len() + chip1_width
-        );
-        assert_eq!(
-            buf.render_line_display(buf.as_str()),
-            "hi \x1b[36m[+10 lines]\x1b[0m + \x1b[36m[+450 chars]\x1b[0m"
-        );
-        assert_eq!(buf.expand_text(), format!("hi {ten_lines} + {long_line}"));
-
-        // Menu triggering is suppressed when the active token contains a paste sentinel.
-        let editor = LineEditor::with_command_items(
-            None,
-            vec![CommandItem {
-                name: "/help".to_string(),
-                description: "Help".to_string(),
-            }],
-        );
-        let mut menu_state = MenuState::default();
-        let mut slash_buf = EditBuffer::new();
-        slash_buf.insert_str("/");
-        slash_buf.insert_paste(&ten_lines);
-        assert!(editor.compute_menu(&slash_buf, &mut menu_state).is_none());
-
-        // Delete only the first chip; second chip remains intact and expands cleanly.
-        buf.cursor = 4;
-        assert!(buf.backspace());
-        assert_eq!(
-            buf.render_line_display(buf.as_str()),
-            "hi  + \x1b[36m[+450 chars]\x1b[0m"
-        );
-        assert_eq!(buf.expand_text(), format!("hi  + {long_line}"));
-        assert_eq!(
-            buf.display_width_of(buf.as_str()),
-            "hi  + ".len() + chip2_width
-        );
-    }
+        _ => Key::Ctrl(0),
+    };
+    Ok(Some(k))
 }

@@ -6,89 +6,63 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nucage::{
+    Catalog, HostHttpClient, OpenApiConfig, RestConfig, Sandbox, ToolRegistry, UpstreamConfig,
+    UpstreamServerConfig as Us, Upstreams,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Deserialize, Default)]
+#[serde(default)]
 pub struct McpServerConfig {
-    #[serde(default)]
     pub command: String,
-    #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
     pub env: HashMap<String, String>,
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub headers: HashMap<String, String>,
-    #[serde(default)]
     pub disabled: bool,
-    /// "stdio" is supported natively; "http", "openapi", and "rest" are supported in Code Mode.
-    #[serde(default, rename = "type")]
+    /// "stdio" is native; "http", "openapi", and "rest" are supported in Code Mode.
+    #[serde(rename = "type")]
     pub transport: Option<String>,
-    #[serde(default)]
     pub timeout: Option<u64>,
-    /// Tool names that should be auto-approved (Claude/Cursor style).
-    #[serde(default, rename = "alwaysAllow")]
+    #[serde(rename = "alwaysAllow")]
     pub always_allow: Vec<String>,
-    /// OpenAPI 3.0/3.1 spec path or URL (`"type": "openapi"` or inferred when set).
-    #[serde(default)]
     pub spec: Option<String>,
-    /// Base URL override for OpenAPI or base URL for REST shorthand.
-    #[serde(default, alias = "baseUrl")]
+    #[serde(alias = "baseUrl")]
     pub base_url: Option<String>,
-    /// Defaults to `true` (GET/HEAD only) for OpenAPI/REST upstreams.
-    #[serde(default, alias = "readOnly")]
+    #[serde(alias = "readOnly")]
     pub read_only: Option<bool>,
-    /// Explicit HTTP method allowlist (overrides `read_only` when non-empty).
-    #[serde(default, alias = "allowMethods")]
+    #[serde(alias = "allowMethods")]
     pub allow_methods: Vec<String>,
-    /// OpenAPI tag filter (case-insensitive).
-    #[serde(default, alias = "includeTags")]
+    #[serde(alias = "includeTags")]
     pub include_tags: Vec<String>,
-    /// OpenAPI path prefix or `*` glob filter.
-    #[serde(default, alias = "includePaths")]
+    #[serde(alias = "includePaths")]
     pub include_paths: Vec<String>,
-    /// Allow private/loopback network targets for OpenAPI/REST upstreams.
-    #[serde(default, alias = "allowPrivateNet")]
+    #[serde(alias = "allowPrivateNet")]
     pub allow_private_net: bool,
-    /// Per-request HTTP timeout override in milliseconds for OpenAPI/REST upstreams.
-    #[serde(default, alias = "timeoutMs")]
+    #[serde(alias = "timeoutMs")]
     pub timeout_ms: Option<u64>,
-    /// Maximum concurrent in-flight HTTP requests for OpenAPI/REST upstreams.
-    #[serde(default, alias = "maxConcurrency")]
+    #[serde(alias = "maxConcurrency")]
     pub max_concurrency: Option<usize>,
-    /// Maximum automatic retries on short rate limits for OpenAPI/REST upstreams.
-    #[serde(default, alias = "maxRetries")]
+    #[serde(alias = "maxRetries")]
     pub max_retries: Option<usize>,
-    /// Optional HTTP GET response cache TTL in seconds.
-    #[serde(default, alias = "cacheTtlSecs")]
+    #[serde(alias = "cacheTtlSecs")]
     pub cache_ttl_secs: Option<u64>,
-    /// Compact REST shorthand endpoint map (`"type": "rest"` or inferred when non-empty).
-    #[serde(default)]
     pub endpoints: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct McpFile {
-    #[serde(default, rename = "mcpServers", alias = "servers")]
-    servers: HashMap<String, McpServerConfig>,
-    #[serde(default, rename = "allowHosts", alias = "allow_hosts")]
-    allow_hosts: Vec<String>,
-    #[serde(default)]
-    presets: Vec<String>,
-    #[serde(default, rename = "cacheTtlSecs", alias = "cache_ttl_secs")]
-    cache_ttl_secs: Option<u64>,
-    #[serde(default, rename = "allowPrivateNet", alias = "allow_private_net")]
-    allow_private_net: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-struct LoadedMcpConfigs {
-    servers: Vec<(String, McpServerConfig)>,
+    #[serde(rename = "mcpServers", alias = "servers")]
+    servers: BTreeMap<String, McpServerConfig>,
+    #[serde(rename = "allowHosts", alias = "allow_hosts")]
     allow_hosts: Vec<String>,
     presets: Vec<String>,
+    #[serde(rename = "cacheTtlSecs", alias = "cache_ttl_secs")]
     cache_ttl_secs: Option<u64>,
+    #[serde(rename = "allowPrivateNet", alias = "allow_private_net")]
     allow_private_net: bool,
 }
 
@@ -120,219 +94,122 @@ struct McpClient {
 }
 
 impl McpClient {
-    fn start(server: &str, config: &McpServerConfig) -> Result<Self, String> {
-        if let Some(kind) = &config.transport
-            && !kind.eq_ignore_ascii_case("stdio")
+    fn start(server: &str, cfg: &McpServerConfig) -> Result<Self, String> {
+        if let Some(k) = &cfg.transport
+            && !k.eq_ignore_ascii_case("stdio")
         {
-            return Err(format!(
-                "transport '{}' is not supported (stdio only)",
-                kind
-            ));
+            return Err(format!("transport '{k}' is not supported (stdio only)"));
         }
-        if config.command.trim().is_empty() {
-            return Err("no command configured".to_string());
+        if cfg.command.trim().is_empty() {
+            return Err("no command configured".into());
         }
-        let mut command = Command::new(&config.command);
-        command
-            .args(&config.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        for (key, value) in &config.env {
-            command.env(key, value);
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("failed to start '{}': {}", config.command, e))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "server has no stdin".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "server has no stdout".to_string())?;
-        let (tx, rx) = mpsc::channel();
+        let mut cmd = Command::new(&cfg.command);
+        cmd.args(&cfg.args).envs(&cfg.env);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        cmd.stderr(Stdio::null());
+        let err = |e| format!("failed to start '{}': {e}", cfg.command);
+        let mut child = cmd.spawn().map_err(err)?;
+        let stdin = child.stdin.take().ok_or("server has no stdin")?;
+        let stdout = child.stdout.take().ok_or("server has no stdout")?;
+        let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
+            let mut it = BufReader::new(stdout).lines().map_while(Result::ok);
+            let _ = it.try_for_each(|l| tx.send(l));
         });
-
-        let mut client = Self {
-            server: server.to_string(),
+        let timeout = Duration::from_secs(cfg.timeout.unwrap_or(120).clamp(1, 600));
+        let mut c = Self {
+            server: server.into(),
             child,
             stdin,
-            lines: rx,
+            lines,
             next_id: 1,
-            timeout: Duration::from_secs(config.timeout.unwrap_or(120).clamp(1, 600)),
+            timeout,
             tools: Vec::new(),
         };
-        client.initialize()?;
-        client.load_tools()?;
-        Ok(client)
-    }
-
-    fn initialize(&mut self) -> Result<(), String> {
-        let params = json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "termx", "version": env!("CARGO_PKG_VERSION")}
-        });
-        self.request_with("initialize", params, Duration::from_secs(15))?;
-        self.notify("notifications/initialized", json!({}))?;
-        Ok(())
-    }
-
-    fn load_tools(&mut self) -> Result<(), String> {
-        let result = self.request_with("tools/list", json!({}), Duration::from_secs(15))?;
-        let Some(items) = result.get("tools").and_then(|v| v.as_array()) else {
-            return Ok(());
-        };
-        for item in items {
-            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let description = item
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let schema = item
-                .get("inputSchema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            self.tools.push(McpTool {
-                full_name: tool_name(&self.server, name),
-                tool: name.to_string(),
-                description,
-                schema,
-            });
+        let (to, ver) = (Duration::from_secs(15), env!("CARGO_PKG_VERSION"));
+        let info = json!({"name": "termx", "version": ver});
+        let pv = "2024-11-05";
+        let init = json!({"protocolVersion": pv, "capabilities": {}, "clientInfo": info});
+        c.req("initialize", init, to)?;
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}});
+        c.write(&note)?;
+        let res = c.req("tools/list", json!({}), to)?;
+        let empty = || json!({"type": "object", "properties": {}});
+        for it in res["tools"].as_array().into_iter().flatten() {
+            if let Some(name) = it["name"].as_str() {
+                c.tools.push(McpTool {
+                    full_name: tool_name(&c.server, name),
+                    tool: name.into(),
+                    description: it["description"].as_str().unwrap_or("").into(),
+                    schema: it.get("inputSchema").cloned().unwrap_or_else(empty),
+                });
+            }
         }
-        Ok(())
+        Ok(c)
     }
-
-    fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
-        let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        self.write(&message)
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let timeout = self.timeout;
-        self.request_with(method, params, timeout)
-    }
-
-    fn request_with(
-        &mut self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, String> {
+    fn req(&mut self, method: &str, params: Value, to: Duration) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
-        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.write(&message)?;
-
-        let deadline = Instant::now() + timeout;
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        let (deadline, s) = (Instant::now() + to, self.server.clone());
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(format!(
-                    "MCP server '{}' timed out on {}",
-                    self.server, method
-                ));
-            }
-            let line = match self.lines.recv_timeout(remaining) {
-                Ok(line) => line,
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(format!(
-                        "MCP server '{}' timed out on {}",
-                        self.server, method
-                    ));
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let line = self.lines.recv_timeout(rem).map_err(|e| match e {
+                RecvTimeoutError::Timeout => format!("MCP server '{s}' timed out on {method}"),
+                RecvTimeoutError::Disconnected => {
+                    format!("MCP server '{s}' closed its stdout")
                 }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(format!("MCP server '{}' closed its stdout", self.server));
+            })?;
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v["id"].as_u64() == Some(id)
+            {
+                if let Some(e) = v.get("error") {
+                    let msg = crate::ui::truncate(&e.to_string(), 500);
+                    return Err(format!("MCP server '{s}' error: {msg}"));
                 }
-            };
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if value.get("id").and_then(|v| v.as_u64()) != Some(id) {
-                continue;
+                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
             }
-            if let Some(error) = value.get("error") {
-                return Err(format!(
-                    "MCP server '{}' error: {}",
-                    self.server,
-                    crate::ui::truncate(&error.to_string(), 500)
-                ));
-            }
-            return Ok(value.get("result").cloned().unwrap_or(Value::Null));
         }
     }
-
     fn write(&mut self, value: &Value) -> Result<(), String> {
-        let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        line.push(b'\n');
-        self.stdin
-            .write_all(&line)
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("failed to write to MCP server '{}': {}", self.server, e))
+        let mut buf = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        buf.push(b'\n');
+        let r = self.stdin.write_all(&buf).and_then(|_| self.stdin.flush());
+        r.map_err(|e| format!("failed to write to MCP server '{}': {e}", self.server))
     }
-
-    fn call(&mut self, tool: &str, arguments: &Value) -> Result<String, String> {
-        let result = self.request("tools/call", json!({"name": tool, "arguments": arguments}))?;
-        let text = result
-            .get("content")
-            .and_then(|v| v.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        if item.get("type").and_then(|v| v.as_str()) == Some("text") {
-                            item.get("text").and_then(|v| v.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        let is_error = result
-            .get("isError")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if is_error {
-            return Err(if text.is_empty() {
-                "MCP tool returned an error".to_string()
-            } else {
-                text
-            });
+    fn call(&mut self, tool: &str, args: &Value) -> Result<String, String> {
+        let p = json!({"name": tool, "arguments": args});
+        let res = self.req("tools/call", p, self.timeout)?;
+        let items = res["content"].as_array().into_iter().flatten();
+        let mut parts = Vec::new();
+        for i in items {
+            if i["type"] == "text"
+                && let Some(t) = i["text"].as_str()
+            {
+                parts.push(t);
+            }
         }
-        if text.is_empty() {
-            Ok(result.to_string())
-        } else {
-            Ok(text)
+        let txt = parts.join("\n");
+        match (res["isError"].as_bool().unwrap_or(false), txt.is_empty()) {
+            (true, true) => Err("MCP tool returned an error".into()),
+            (true, false) => Err(txt),
+            (false, true) => Ok(res.to_string()),
+            (false, false) => Ok(txt),
         }
     }
 }
 
 impl Drop for McpClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = (self.child.kill(), self.child.wait());
     }
 }
 
-/// A set of running MCP servers and their tools (either direct stdio clients
-/// or an in-process `nucage::Sandbox` when Code Mode is enabled).
+/// Running MCP servers and tools (direct stdio clients or in-process `nucage::Sandbox`).
+#[derive(Default)]
 pub struct McpManager {
     clients: Vec<McpClient>,
-    tools: Vec<(String, usize, String)>, // full name, client index, original name
+    tools: Vec<(String, usize, String)>,
     pub errors: Vec<String>,
     allowed: Vec<String>,
     codemode: bool,
@@ -340,926 +217,422 @@ pub struct McpManager {
     upstream_tools: usize,
     native_tools: usize,
     allowed_hosts: Vec<String>,
-    sandbox: Option<Arc<nucage::Sandbox>>,
+    sandbox: Option<Arc<Sandbox>>,
 }
 
-impl Default for McpManager {
-    fn default() -> Self {
-        Self::empty()
-    }
+macro_rules! mcp_getters {
+    ($($fn:ident(&$s:ident $(, $a:ident: $at:ty)*) -> $ret:ty { $($body:tt)* }),* $(,)?) => {
+        $(pub fn $fn(&$s $(, $a: $at)*) -> $ret { $($body)* })*
+    };
 }
 
 impl McpManager {
     pub fn empty() -> Self {
-        Self {
-            clients: Vec::new(),
-            tools: Vec::new(),
-            errors: Vec::new(),
-            allowed: Vec::new(),
-            codemode: false,
-            codemode_servers: 0,
-            upstream_tools: 0,
-            native_tools: 0,
-            allowed_hosts: Vec::new(),
-            sandbox: None,
-        }
+        Self::default()
     }
-
-    /// Start every stdio server configured in `.mcp.json`, `.termx/mcp.json`
-    /// and `~/.config/termx/mcp.json`. Failures are reported but non-fatal.
     #[allow(dead_code)]
-    pub fn start(project_root: &Path, trust_project: bool) -> Self {
-        Self::start_with_options(project_root, trust_project, false)
+    pub fn start(root: &Path, trust: bool) -> Self {
+        Self::start_with_options(root, trust, false)
     }
-
-    /// Start configured MCP servers, optionally wrapping them in an in-process
-    /// `nucage::Sandbox` (Code Mode) that exposes only `search_tools` and `execute_nu`.
     #[allow(dead_code)]
-    pub fn start_with_options(project_root: &Path, trust_project: bool, codemode: bool) -> Self {
-        Self::start_with_codemode(
-            project_root,
-            trust_project,
-            CodeModeOptions {
-                enabled: codemode,
-                ..Default::default()
-            },
-        )
+    pub fn start_with_options(root: &Path, trust: bool, enabled: bool) -> Self {
+        let opts = CodeModeOptions {
+            enabled,
+            ..Default::default()
+        };
+        Self::start_with_codemode(root, trust, opts)
     }
-
-    /// Start configured MCP/OpenAPI/REST servers with full Code Mode options
-    /// (built-in presets, `--allow-host`, HTTP response cache TTL).
-    pub fn start_with_codemode(
-        project_root: &Path,
-        trust_project: bool,
-        options: CodeModeOptions,
-    ) -> Self {
-        let lsp = Arc::new(Mutex::new(crate::lsp::LspManager::new(
-            project_root.to_path_buf(),
-        )));
-        Self::start_with_native(project_root, trust_project, options, lsp)
+    pub fn start_with_codemode(root: &Path, trust: bool, opts: CodeModeOptions) -> Self {
+        let lsp = Arc::new(Mutex::new(crate::lsp::LspManager::new(root.to_path_buf())));
+        Self::start_with_native(root, trust, opts, lsp)
     }
-
-    /// Start configured MCP/OpenAPI/REST servers and mount native in-process
-    /// `nucage` tools backed by the shared `LspManager`.
     pub fn start_with_native(
-        project_root: &Path,
-        trust_project: bool,
-        options: CodeModeOptions,
+        root: &Path,
+        trust: bool,
+        opts: CodeModeOptions,
         lsp: Arc<Mutex<crate::lsp::LspManager>>,
     ) -> Self {
         let no_mcp = std::env::var("TERMX_NO_MCP").ok().as_deref() == Some("1");
-        if no_mcp && !options.enabled {
+        if no_mcp && !opts.enabled {
             return Self::empty();
         }
         let loaded = if no_mcp {
-            LoadedMcpConfigs::default()
+            McpFile::default()
         } else {
-            load_mcp_configs(project_root, trust_project)
+            load_mcp_configs(root, trust)
         };
-        if options.enabled {
-            return Self::start_codemode(project_root, loaded, options, lsp);
+        if opts.enabled {
+            return Self::start_codemode(root, loaded, opts, lsp);
         }
-        let mut manager = Self::empty();
-        for (name, config) in loaded.servers {
-            if config.disabled {
-                continue;
-            }
-            match McpClient::start(&name, &config) {
+        let mut mgr = Self::empty();
+        for (name, cfg) in loaded.servers.into_iter().filter(|(_, c)| !c.disabled) {
+            match McpClient::start(&name, &cfg) {
                 Ok(client) => {
-                    let index = manager.clients.len();
-                    for tool in &client.tools {
-                        if manager
-                            .tools
-                            .iter()
-                            .any(|(full, _, _)| full == &tool.full_name)
-                        {
+                    let idx = mgr.clients.len();
+                    for t in &client.tools {
+                        if mgr.tools.iter().any(|(f, _, _)| f == &t.full_name) {
                             continue;
                         }
-                        manager
-                            .tools
-                            .push((tool.full_name.clone(), index, tool.tool.clone()));
-                        if config
-                            .always_allow
-                            .iter()
-                            .any(|name| name == "*" || name == &tool.tool)
-                        {
-                            manager.allowed.push(tool.full_name.clone());
+                        mgr.tools.push((t.full_name.clone(), idx, t.tool.clone()));
+                        if cfg.always_allow.iter().any(|r| r == "*" || r == &t.tool) {
+                            mgr.allowed.push(t.full_name.clone());
                         }
                     }
-                    manager.clients.push(client);
+                    mgr.clients.push(client);
                 }
-                Err(err) => {
-                    manager.errors.push(format!("{}: {}", name, err));
-                }
+                Err(e) => mgr.errors.push(format!("{name}: {e}")),
             }
         }
-        manager
+        mgr
     }
-
     fn start_codemode(
-        project_root: &Path,
-        loaded: LoadedMcpConfigs,
-        options: CodeModeOptions,
+        root: &Path,
+        mut loaded: McpFile,
+        opts: CodeModeOptions,
         lsp: Arc<Mutex<crate::lsp::LspManager>>,
     ) -> Self {
-        let mut manager = Self::empty();
-        manager.codemode = true;
-
-        let native = crate::nucage_tools::build_native_tools(project_root.to_path_buf(), lsp);
-        let native_count = native.len();
-
-        let effective_cache_ttl = options.http_cache_ttl_secs.or(loaded.cache_ttl_secs);
-        let allow_private_net = options.allow_private_net || loaded.allow_private_net;
-
-        let mut allow_hosts = merge_unique_ci(&loaded.allow_hosts, &options.allow_hosts);
-        allow_hosts.retain(|h| !h.is_empty());
-
-        let mut raw_presets = loaded.presets;
-        raw_presets.extend(options.presets);
-        let preset_names = merge_unique_ci(&[], &nucage::parse_preset_names(&raw_presets));
-
-        let mut upstream_config = nucage::UpstreamConfig::default();
-        let mut server_always_allow: HashMap<String, Vec<String>> = HashMap::new();
-
-        for (name, config) in loaded.servers {
-            if config.disabled {
-                continue;
-            }
-            match to_nucage_server(&config, effective_cache_ttl) {
-                Ok(server) => {
-                    server_always_allow.insert(name.clone(), config.always_allow);
-                    upstream_config.servers.insert(name, server);
+        let mut mgr = Self {
+            codemode: true,
+            ..Self::empty()
+        };
+        let native = crate::nucage_tools::build_native_tools(root.to_path_buf(), lsp);
+        let ttl = opts.http_cache_ttl_secs.or(loaded.cache_ttl_secs);
+        let priv_net = opts.allow_private_net || loaded.allow_private_net;
+        let hosts = merge_unique_ci(&loaded.allow_hosts, &opts.allow_hosts);
+        loaded.presets.extend(opts.presets);
+        let (mut up_cfg, mut always) = (UpstreamConfig::default(), HashMap::new());
+        for (n, cfg) in loaded.servers.into_iter().filter(|(_, c)| !c.disabled) {
+            match to_nucage_server(&cfg, ttl) {
+                Ok(s) => {
+                    always.insert(n.clone(), cfg.always_allow);
+                    up_cfg.servers.insert(n, s);
                 }
-                Err(err) => {
-                    manager.errors.push(format!("{}: {}", name, err));
-                }
+                Err(e) => mgr.errors.push(format!("{n}: {e}")),
             }
         }
-
-        for preset in preset_names {
-            match nucage::build_preset(&preset, effective_cache_ttl) {
-                Ok((name, rest_cfg)) => {
-                    upstream_config
-                        .servers
-                        .entry(name)
-                        .or_insert(nucage::UpstreamServerConfig::Rest(rest_cfg));
+        for p in merge_unique_ci(&[], &nucage::parse_preset_names(&loaded.presets)) {
+            match nucage::build_preset(&p, ttl) {
+                Ok((n, cfg)) => {
+                    up_cfg.servers.entry(n).or_insert(Us::Rest(cfg));
                 }
-                Err(err) => {
-                    manager.errors.push(format!("preset '{}': {err:#}", preset));
-                }
+                Err(e) => mgr.errors.push(format!("preset '{p}': {e:#}")),
             }
         }
-
-        let (connected_names, registry, mut catalog) = if !upstream_config.servers.is_empty() {
-            // `Upstreams::connect_config_resilient` creates its own Tokio runtime and
-            // calls `block_on`, so run it off any caller Tokio worker thread.
-            let connect_result = std::thread::spawn(move || {
-                nucage::Upstreams::connect_config_resilient(upstream_config)
-            })
-            .join();
-
-            match connect_result {
-                Ok(Ok((upstreams, errs))) => {
-                    manager.errors.extend(errs);
-                    let connected_names = upstreams.server_names();
-                    manager.codemode_servers = upstreams.server_count();
-                    let (registry, catalog) = nucage::ToolRegistry::from_upstreams(upstreams);
-                    (connected_names, registry, catalog)
+        let (mut conn, mut reg) = (Vec::new(), ToolRegistry::empty());
+        let mut cat = Catalog::empty();
+        if !up_cfg.servers.is_empty() {
+            // `connect_config_resilient` owns a Tokio runtime, so run it off caller workers.
+            let h = std::thread::spawn(move || Upstreams::connect_config_resilient(up_cfg));
+            match h.join() {
+                Ok(Ok((up, errs))) => {
+                    mgr.errors.extend(errs);
+                    (conn, mgr.codemode_servers) = (up.server_names(), up.server_count());
+                    (reg, cat) = ToolRegistry::from_upstreams(up);
                 }
-                Ok(Err(err)) => {
-                    manager.errors.push(format!("codemode: {err:#}"));
-                    (
-                        Vec::new(),
-                        nucage::ToolRegistry::empty(),
-                        nucage::Catalog::empty(),
-                    )
-                }
-                Err(_) => {
-                    manager
-                        .errors
-                        .push("codemode: upstream connection thread panicked".to_string());
-                    (
-                        Vec::new(),
-                        nucage::ToolRegistry::empty(),
-                        nucage::Catalog::empty(),
-                    )
-                }
+                Ok(Err(e)) => mgr.errors.push(format!("codemode: {e:#}")),
+                Err(_) => mgr
+                    .errors
+                    .push("codemode: upstream connection thread panicked".into()),
             }
-        } else {
-            (
-                Vec::new(),
-                nucage::ToolRegistry::empty(),
-                nucage::Catalog::empty(),
-            )
-        };
-
-        let registry = registry.with_native_tools(&mut catalog, native);
-        manager.native_tools = native_count;
-        manager.upstream_tools = catalog.tools.len();
-
-        let timeout = nucage::Sandbox::default_timeout();
-        let http_client = if allow_hosts.is_empty() {
-            None
-        } else {
-            match nucage::HostHttpClient::new(
-                allow_hosts.clone(),
-                allow_private_net,
-                timeout,
-                nucage::MAX_UPSTREAM_BYTES,
-                8,
-            ) {
-                Ok(client) => {
-                    let client =
-                        client.with_cache_ttl(effective_cache_ttl.map(Duration::from_secs));
-                    Some(Arc::new(client))
-                }
-                Err(err) => {
-                    manager.errors.push(format!(
-                        "codemode: failed to build host HTTP client: {err:#}"
-                    ));
-                    None
-                }
+        }
+        mgr.native_tools = native.len();
+        let reg = reg.with_native_tools(&mut cat, native);
+        mgr.upstream_tools = cat.tools.len();
+        let (to, mut http) = (Sandbox::default_timeout(), None);
+        if !hosts.is_empty() {
+            let max = nucage::MAX_UPSTREAM_BYTES;
+            match HostHttpClient::new(hosts.clone(), priv_net, to, max, 8) {
+                Ok(c) => http = Some(Arc::new(c.with_cache_ttl(ttl.map(Duration::from_secs)))),
+                Err(e) => mgr
+                    .errors
+                    .push(format!("codemode: failed to build host HTTP client: {e:#}")),
             }
-        };
-
-        if manager.upstream_tools > 0 || http_client.is_some() {
-            let has_http = http_client.is_some();
-            match nucage::Sandbox::with_host_http(Arc::new(registry), catalog, http_client, timeout)
-            {
-                Ok(sandbox) => {
+        }
+        if mgr.upstream_tools > 0 || http.is_some() {
+            let has_http = http.is_some();
+            match Sandbox::with_host_http(Arc::new(reg), cat, http, to) {
+                Ok(sb) => {
                     if has_http {
-                        manager.allowed_hosts = allow_hosts;
+                        mgr.allowed_hosts = hosts;
                     }
-                    manager.sandbox = Some(Arc::new(sandbox));
-                    manager.allowed.push("search_tools".to_string());
-                    let allow_execute = !connected_names.is_empty()
-                        && connected_names.iter().all(|name| {
-                            server_always_allow.get(name).is_some_and(|rules| {
-                                rules.iter().any(|r| r == "*" || r == "execute_nu")
-                            })
-                        });
-                    if allow_execute {
-                        manager.allowed.push("execute_nu".to_string());
+                    mgr.sandbox = Some(Arc::new(sb));
+                    mgr.allowed.push("search_tools".into());
+                    let has_ex = |r: &Vec<String>| r.iter().any(|x| x == "*" || x == "execute_nu");
+                    if !conn.is_empty() && conn.iter().all(|n| always.get(n).is_some_and(has_ex)) {
+                        mgr.allowed.push("execute_nu".into());
                     }
                 }
-                Err(err) => {
-                    manager
-                        .errors
-                        .push(format!("codemode: failed to build sandbox: {err:#}"));
-                }
+                Err(e) => mgr
+                    .errors
+                    .push(format!("codemode: failed to build sandbox: {e:#}")),
             }
         }
-
-        manager
+        mgr
     }
-
-    pub fn is_codemode(&self) -> bool {
-        self.codemode
-    }
-
-    pub fn sandbox(&self) -> Option<Arc<nucage::Sandbox>> {
-        self.sandbox.clone()
-    }
-
-    pub fn upstream_tool_count(&self) -> usize {
-        self.upstream_tools.saturating_sub(self.native_tools)
-    }
-
-    pub fn native_tool_count(&self) -> usize {
-        self.native_tools
-    }
-
+    mcp_getters!(
+        is_codemode(&self) -> bool { self.codemode },
+        sandbox(&self) -> Option<Arc<Sandbox>> { self.sandbox.clone() },
+        upstream_tool_count(&self) -> usize {
+            self.upstream_tools.saturating_sub(self.native_tools)
+        },
+        native_tool_count(&self) -> usize { self.native_tools },
+        allowed_hosts(&self) -> &[String] { &self.allowed_hosts },
+        allowed_tools(&self) -> Vec<String> { self.allowed.clone() },
+        sandbox_stats(&self) -> Option<nucage::SandboxStats> {
+            self.sandbox.as_ref().map(|s| s.stats())
+        },
+        session_keys(&self) -> Vec<String> {
+            self.sandbox.as_ref().map(|s| s.session_keys()).unwrap_or_default()
+        },
+        server_count(&self) -> usize {
+            if self.codemode { self.codemode_servers } else { self.clients.len() }
+        },
+        tool_count(&self) -> usize {
+            let n = usize::from(self.sandbox.is_some()) * 2;
+            if self.codemode { n } else { self.tools.len() }
+        },
+        load_session_cache(&self, path: &Path) -> usize {
+            self.sandbox.as_ref().filter(|_| path.is_file())
+                .and_then(|sb| sb.load_session(path).ok()).unwrap_or(0)
+        },
+        descriptions(&self) -> Vec<String> {
+            if self.codemode {
+                self.sandbox.as_ref().map(|_| vec!["search_tools".into(), "execute_nu".into()])
+                    .unwrap_or_default()
+            } else {
+                self.tools.iter().map(|(f, _, _)| f.clone()).collect()
+            }
+        },
+    );
     pub fn save_session_cache(&self, path: &Path) {
-        if let Some(sandbox) = &self.sandbox
-            && !sandbox.session_keys().is_empty()
+        if let Some(sb) = &self.sandbox
+            && !sb.session_keys().is_empty()
         {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if let Some(p) = path.parent() {
+                let _ = std::fs::create_dir_all(p);
             }
-            let _ = sandbox.save_session(path);
+            let _ = sb.save_session(path);
         }
     }
-
-    pub fn load_session_cache(&self, path: &Path) -> usize {
-        if let Some(sandbox) = &self.sandbox
-            && path.is_file()
-        {
-            return sandbox.load_session(path).unwrap_or(0);
-        }
-        0
-    }
-
-    pub fn allowed_hosts(&self) -> &[String] {
-        &self.allowed_hosts
-    }
-
-    pub fn session_keys(&self) -> Vec<String> {
-        self.sandbox
-            .as_ref()
-            .map(|sandbox| sandbox.session_keys())
-            .unwrap_or_default()
-    }
-
-    pub fn sandbox_stats(&self) -> Option<nucage::SandboxStats> {
-        self.sandbox.as_ref().map(|sandbox| sandbox.stats())
-    }
-
-    pub fn server_count(&self) -> usize {
-        if self.codemode {
-            self.codemode_servers
-        } else {
-            self.clients.len()
-        }
-    }
-
-    pub fn tool_count(&self) -> usize {
-        if self.codemode {
-            if self.sandbox.is_some() { 2 } else { 0 }
-        } else {
-            self.tools.len()
-        }
-    }
-
-    /// OpenAI tool schemas for every exposed MCP tool (or the 2 nucage meta-tools in Code Mode).
+    /// OpenAI tool schemas for exposed MCP tools (or the 2 `nucage` meta-tools in Code Mode).
     pub fn schemas(&self) -> Vec<Value> {
         if self.codemode {
-            let Some(sandbox) = &self.sandbox else {
+            let Some(sb) = &self.sandbox else {
                 return Vec::new();
             };
-            let mut execute_desc = nucage::execute_nu_description(sandbox.catalog());
+            let mut desc = nucage::execute_nu_description(sb.catalog());
             if !self.allowed_hosts.is_empty() {
-                execute_desc.push_str(&format!(
-                    "\nAllowed HTTP hosts via `http get <url>`: {}.",
-                    self.allowed_hosts.join(", ")
-                ));
+                let hs = self.allowed_hosts.join(", ");
+                desc.push_str(&format!("\nAllowed HTTP hosts via `http get <url>`: {hs}."));
             }
+            let qd = "Keyword or namespace to search for";
+            let dd = "Return full JSON schemas for top 3 matches";
+            let cd = "Nushell pipeline calling upstream tools";
+            let sp = json!({"type":"object","required":["query"],"properties":{
+                "query":{"type":"string","description":qd},
+                "detail":{"type":"boolean","description":dd}
+            }});
+            let ep = json!({"type":"object","required":["code"],"properties":{
+                "code":{"type":"string","description":cd}
+            }});
             return vec![
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": "search_tools",
-                        "description": nucage::SEARCH_TOOLS_DESCRIPTION,
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "query": {
-                                    "type": "string",
-                                    "description": "Keyword or namespace to search for"
-                                },
-                                "detail": {
-                                    "type": "boolean",
-                                    "description": "Return full JSON schemas for top 3 matches"
-                                }
-                            },
-                            "required": ["query"]
-                        }
-                    }
-                }),
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": "execute_nu",
-                        "description": execute_desc,
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "code": {
-                                    "type": "string",
-                                    "description": "Nushell pipeline calling upstream tools"
-                                }
-                            },
-                            "required": ["code"]
-                        }
-                    }
-                }),
+                fn_schema("search_tools", nucage::SEARCH_TOOLS_DESCRIPTION, sp),
+                fn_schema("execute_nu", &desc, ep),
             ];
         }
-        let mut schemas = Vec::new();
-        for client in &self.clients {
-            for tool in &client.tools {
-                schemas.push(json!({
-                    "type": "function",
-                    "function": {
-                        "name": tool.full_name,
-                        "description": format!("[MCP:{}] {}", client.server, tool.description),
-                        "parameters": tool.schema,
-                    }
-                }));
+        let mut out = Vec::new();
+        for c in &self.clients {
+            for t in &c.tools {
+                let d = format!("[MCP:{}] {}", c.server, t.description);
+                out.push(fn_schema(&t.full_name, &d, t.schema.clone()));
             }
         }
-        schemas
+        out
     }
-
-    /// MCP tools configured with `alwaysAllow`, as permission allow rules.
-    pub fn allowed_tools(&self) -> Vec<String> {
-        self.allowed.clone()
-    }
-
-    pub fn descriptions(&self) -> Vec<String> {
-        if self.codemode {
-            if self.sandbox.is_some() {
-                vec!["search_tools".to_string(), "execute_nu".to_string()]
-            } else {
-                Vec::new()
-            }
-        } else {
-            self.tools.iter().map(|(full, _, _)| full.clone()).collect()
-        }
-    }
-
-    pub fn call(&mut self, full_name: &str, arguments: &Value) -> Result<String, String> {
-        let (_, client_index, tool) = self
-            .tools
-            .iter()
-            .find(|(full, _, _)| full == full_name)
-            .ok_or_else(|| format!("unknown MCP tool '{}'", full_name))?;
-        let client = self
-            .clients
-            .get_mut(*client_index)
-            .ok_or_else(|| "MCP client disappeared".to_string())?;
-        client.call(tool, arguments)
+    pub fn call(&mut self, full_name: &str, args: &Value) -> Result<String, String> {
+        let hit = self.tools.iter().find(|(f, _, _)| f == full_name);
+        let (_, idx, tool) = hit.ok_or_else(|| format!("unknown MCP tool '{full_name}'"))?;
+        let cli = self.clients.get_mut(*idx).ok_or("MCP client disappeared")?;
+        cli.call(tool, args)
     }
 }
 
-/// Format a compact, human-readable compression/cache telemetry line for `execute_nu`.
-/// Returns `None` when no upstream calls, cache hits, upstream bytes, or session keys occurred.
-pub fn format_exec_audit(audit: &nucage::ExecAudit) -> Option<String> {
-    if audit.upstream_calls == 0
-        && audit.cache_hits == 0
-        && audit.response_bytes == 0
-        && audit.session_keys == 0
-    {
+fn fn_schema(name: &str, desc: &str, params: Value) -> Value {
+    json!({"type":"function","function":{"name":name,"description":desc,"parameters":params}})
+}
+
+/// Format a compact compression/cache telemetry line for `execute_nu`.
+pub fn format_exec_audit(a: &nucage::ExecAudit) -> Option<String> {
+    let empty = a.upstream_calls == 0 && a.cache_hits == 0;
+    if empty && a.response_bytes == 0 && a.session_keys == 0 {
         return None;
     }
-    let mut parts: Vec<String> = Vec::new();
-    if audit.upstream_calls > 0 || audit.cache_hits == 0 {
-        let label = if audit.upstream_calls == 1 {
-            "call"
+    let pl = |n| if n == 1 { "" } else { "s" };
+    let mut p = Vec::new();
+    if a.upstream_calls > 0 || a.cache_hits == 0 {
+        p.push(format!("{} call{}", a.upstream_calls, pl(a.upstream_calls)));
+    }
+    if a.response_bytes > 0 {
+        let (raw, out) = (fmt_bytes(a.response_bytes), fmt_bytes(a.output_bytes));
+        let saved = if a.response_bytes > a.output_bytes {
+            let pct = (1.0 - a.output_bytes as f64 / a.response_bytes as f64) * 100.0;
+            format!(" ({pct:.1}% saved)")
         } else {
-            "calls"
+            String::new()
         };
-        parts.push(format!("{} {}", audit.upstream_calls, label));
+        p.push(format!("{raw} → {out}{saved}"));
     }
-    if audit.response_bytes > 0 {
-        let raw = format_bytes(audit.response_bytes);
-        let out = format_bytes(audit.output_bytes);
-        if audit.response_bytes > audit.output_bytes {
-            let saved_pct =
-                (1.0 - (audit.output_bytes as f64 / audit.response_bytes as f64)) * 100.0;
-            parts.push(format!("{raw} → {out} ({saved_pct:.1}% saved)"));
-        } else {
-            parts.push(format!("{raw} → {out}"));
-        }
+    p.push(format!("{}ms", a.elapsed_ms));
+    if a.cache_hits > 0 {
+        p.push(format!("{} cached", a.cache_hits));
     }
-    parts.push(format!("{}ms", audit.elapsed_ms));
-    if audit.cache_hits > 0 {
-        parts.push(format!("{} cached", audit.cache_hits));
+    if a.session_keys > 0 {
+        let k = a.session_keys;
+        p.push(format!("{k} cached key{}", pl(k)));
     }
-    if audit.session_keys > 0 {
-        let key_label = if audit.session_keys == 1 {
-            "cached key"
-        } else {
-            "cached keys"
-        };
-        parts.push(format!("{} {}", audit.session_keys, key_label));
-    }
-    Some(format!("nucage: {}", parts.join(" · ")))
+    Some(format!("nucage: {}", p.join(" · ")))
 }
 
-fn format_bytes(bytes: usize) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    if bytes as f64 >= MB {
-        format!("{:.1} MB", bytes as f64 / MB)
-    } else if bytes as f64 >= KB {
-        format!("{:.1} KB", bytes as f64 / KB)
-    } else {
-        format!("{} B", bytes)
+fn fmt_bytes(bytes: usize) -> String {
+    match bytes as f64 {
+        b if b >= 1_048_576.0 => format!("{:.1} MB", b / 1_048_576.0),
+        b if b >= 1024.0 => format!("{:.1} KB", b / 1024.0),
+        _ => format!("{bytes} B"),
     }
 }
 
 fn merge_unique_ci(first: &[String], second: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in first.iter().chain(second.iter()) {
-        for item in raw.split(',') {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !out
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
-            {
-                out.push(trimmed.to_string());
-            }
+    let mut out: Vec<String> = Vec::new();
+    let it = first.iter().chain(second).flat_map(|s| s.split(','));
+    for s in it.map(str::trim) {
+        if !s.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(s)) {
+            out.push(s.into());
         }
     }
     out
 }
 
-fn to_nucage_server(
-    config: &McpServerConfig,
-    default_cache_ttl_secs: Option<u64>,
-) -> Result<nucage::UpstreamServerConfig, String> {
-    let transport = config
+fn trim_opt(v: &Option<String>) -> Option<String> {
+    let s = v.as_deref()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn to_btree(m: &HashMap<String, String>) -> BTreeMap<String, String> {
+    m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+fn to_nucage_server(cfg: &McpServerConfig, def_ttl: Option<u64>) -> Result<Us, String> {
+    let tr = cfg
         .transport
         .as_deref()
         .map(|t| t.trim().to_ascii_lowercase());
-    let has_spec = config.spec.as_deref().is_some_and(|s| !s.trim().is_empty());
-    let inferred_openapi = transport.is_none() && has_spec;
-    let inferred_rest = transport.is_none() && !has_spec && !config.endpoints.is_empty();
-    let inferred_http = transport.is_none()
-        && !has_spec
-        && config.endpoints.is_empty()
-        && config.command.trim().is_empty()
-        && config.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+    let (spec, url, t) = (trim_opt(&cfg.spec), trim_opt(&cfg.url), tr.as_deref());
+    let to_ms = cfg.timeout.map(|s| s.saturating_mul(1000));
+    let timeout_ms = cfg.timeout_ms.or(to_ms);
+    let cache_ttl_secs = cfg.cache_ttl_secs.or(def_ttl);
+    let read_only = cfg.read_only.unwrap_or(true);
+    let headers = to_btree(&cfg.headers);
 
-    if inferred_openapi || transport.as_deref() == Some("openapi") {
-        let spec = config
-            .spec
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "no spec configured".to_string())?
-            .to_string();
-        let base_url = config
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-            .map(str::to_string);
-        let headers: BTreeMap<String, String> = config
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let timeout_ms = config
-            .timeout_ms
-            .or_else(|| config.timeout.map(|secs| secs.saturating_mul(1000)));
-        return Ok(nucage::UpstreamServerConfig::OpenApi(
-            nucage::OpenApiConfig {
-                spec,
-                base_url,
-                headers,
-                read_only: config.read_only.unwrap_or(true),
-                allow_methods: config.allow_methods.clone(),
-                include_tags: config.include_tags.clone(),
-                include_paths: config.include_paths.clone(),
-                allow_private_net: config.allow_private_net,
-                timeout_ms,
-                max_concurrency: config.max_concurrency,
-                max_retries: config.max_retries,
-                cache_ttl_secs: config.cache_ttl_secs.or(default_cache_ttl_secs),
-            },
-        ));
-    }
-
-    if inferred_rest || transport.as_deref() == Some("rest") {
-        let base_url = config
-            .base_url
-            .as_deref()
-            .or(config.url.as_deref())
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-            .ok_or_else(|| "no base_url configured".to_string())?
-            .to_string();
-        if config.endpoints.is_empty() {
-            return Err("no endpoints configured".to_string());
-        }
-        let headers: BTreeMap<String, String> = config
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let timeout_ms = config
-            .timeout_ms
-            .or_else(|| config.timeout.map(|secs| secs.saturating_mul(1000)));
-        return Ok(nucage::UpstreamServerConfig::Rest(nucage::RestConfig {
-            base_url,
+    if t == Some("openapi") || (t.is_none() && spec.is_some()) {
+        return Ok(Us::OpenApi(OpenApiConfig {
+            spec: spec.ok_or("no spec configured")?,
+            base_url: trim_opt(&cfg.base_url),
             headers,
-            read_only: config.read_only.unwrap_or(true),
-            allow_methods: config.allow_methods.clone(),
-            allow_private_net: config.allow_private_net,
+            read_only,
+            allow_methods: cfg.allow_methods.clone(),
+            include_tags: cfg.include_tags.clone(),
+            include_paths: cfg.include_paths.clone(),
+            allow_private_net: cfg.allow_private_net,
             timeout_ms,
-            max_concurrency: config.max_concurrency,
-            max_retries: config.max_retries,
-            cache_ttl_secs: config.cache_ttl_secs.or(default_cache_ttl_secs),
-            endpoints: config.endpoints.clone(),
+            max_concurrency: cfg.max_concurrency,
+            max_retries: cfg.max_retries,
+            cache_ttl_secs,
         }));
     }
-
-    if inferred_http
-        || matches!(
-            transport.as_deref(),
-            Some("http" | "streamable-http" | "streamable_http")
-        )
-    {
-        let url = config
-            .url
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-            .ok_or_else(|| "no url configured".to_string())?
-            .to_string();
-        let headers: BTreeMap<String, String> = config
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        return Ok(nucage::UpstreamServerConfig::Http { url, headers });
+    if t == Some("rest") || (t.is_none() && spec.is_none() && !cfg.endpoints.is_empty()) {
+        if cfg.endpoints.is_empty() {
+            return Err("no endpoints configured".into());
+        }
+        let base = trim_opt(&cfg.base_url).or(url);
+        let base_url = base.ok_or("no base_url configured")?;
+        return Ok(Us::Rest(RestConfig {
+            base_url,
+            headers,
+            read_only,
+            allow_methods: cfg.allow_methods.clone(),
+            allow_private_net: cfg.allow_private_net,
+            timeout_ms,
+            max_concurrency: cfg.max_concurrency,
+            max_retries: cfg.max_retries,
+            cache_ttl_secs,
+            endpoints: cfg.endpoints.clone(),
+        }));
     }
-
-    if let Some(kind) = &transport
-        && kind != "stdio"
+    let http = matches!(t, Some("http" | "streamable-http" | "streamable_http"));
+    let empty_cmd = cfg.endpoints.is_empty() && cfg.command.trim().is_empty();
+    let inf = t.is_none() && spec.is_none() && empty_cmd;
+    if http || (inf && url.is_some()) {
+        let url = url.ok_or("no url configured")?;
+        return Ok(Us::Http { url, headers });
+    }
+    if let Some(k) = t
+        && k != "stdio"
     {
         return Err(format!(
-            "transport '{}' is not supported (stdio, http, openapi, or rest)",
-            kind
+            "transport '{k}' is not supported (stdio, http, openapi, or rest)"
         ));
     }
-
-    if config.command.trim().is_empty() {
-        return Err("no command configured".to_string());
+    if cfg.command.trim().is_empty() {
+        return Err("no command configured".into());
     }
-    let mut command = Vec::with_capacity(1 + config.args.len());
-    command.push(config.command.clone());
-    command.extend(config.args.iter().cloned());
-    let env: BTreeMap<String, String> = config
-        .env
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    Ok(nucage::UpstreamServerConfig::Stdio {
+    let mut command = vec![cfg.command.clone()];
+    command.extend(cfg.args.iter().cloned());
+    let env = to_btree(&cfg.env);
+    Ok(Us::Stdio {
         command,
         env,
         cwd: None,
     })
 }
 
-fn load_mcp_configs(project_root: &Path, trust_project: bool) -> LoadedMcpConfigs {
-    let mut files: Vec<PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        files.push(
-            PathBuf::from(home)
-                .join(".config")
-                .join("termx")
-                .join("mcp.json"),
-        );
+fn load_mcp_configs(root: &Path, trust: bool) -> McpFile {
+    let mut files = Vec::new();
+    if let Some(h) = std::env::var_os("HOME") {
+        files.push(PathBuf::from(h).join(".config/termx/mcp.json"));
     }
-    if trust_project {
-        files.push(project_root.join(".mcp.json"));
-        files.push(project_root.join(".termx").join("mcp.json"));
+    if trust {
+        files.extend([root.join(".mcp.json"), root.join(".termx/mcp.json")]);
     }
-
-    let mut merged_servers: HashMap<String, McpServerConfig> = HashMap::new();
-    let mut allow_hosts: Vec<String> = Vec::new();
-    let mut presets: Vec<String> = Vec::new();
-    let mut cache_ttl_secs: Option<u64> = None;
-    let mut allow_private_net = false;
-
+    let mut out = McpFile::default();
     for path in files {
         let Ok(data) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let file: McpFile = match serde_json::from_str(&data) {
-            Ok(file) => file,
-            Err(err) => {
-                eprintln!("warning: invalid MCP config {}: {}", path.display(), err);
-                continue;
-            }
+        let parsed = serde_json::from_str::<McpFile>(&data);
+        let Ok(file) = parsed.inspect_err(|e| {
+            eprintln!("warning: invalid MCP config {}: {e}", path.display());
+        }) else {
+            continue;
         };
-        for (name, config) in file.servers {
-            merged_servers.insert(name, config);
-        }
-        allow_hosts = merge_unique_ci(&allow_hosts, &file.allow_hosts);
-        presets = merge_unique_ci(&presets, &file.presets);
-        if file.cache_ttl_secs.is_some() {
-            cache_ttl_secs = file.cache_ttl_secs;
-        }
-        allow_private_net |= file.allow_private_net;
+        out.servers.extend(file.servers);
+        out.allow_hosts = merge_unique_ci(&out.allow_hosts, &file.allow_hosts);
+        out.presets = merge_unique_ci(&out.presets, &file.presets);
+        out.cache_ttl_secs = file.cache_ttl_secs.or(out.cache_ttl_secs);
+        out.allow_private_net |= file.allow_private_net;
     }
-    let mut servers: Vec<(String, McpServerConfig)> = merged_servers.into_iter().collect();
-    servers.sort_by(|a, b| a.0.cmp(&b.0));
-    LoadedMcpConfigs {
-        servers,
-        allow_hosts,
-        presets,
-        cache_ttl_secs,
-        allow_private_net,
-    }
+    out
 }
 
-#[cfg(test)]
-fn load_configs(project_root: &Path, trust_project: bool) -> Vec<(String, McpServerConfig)> {
-    load_mcp_configs(project_root, trust_project).servers
+fn clean_id(v: &str) -> String {
+    let f = |c: char| match c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+        true => c.to_ascii_lowercase(),
+        false => '_',
+    };
+    v.chars().map(f).collect()
 }
 
 fn tool_name(server: &str, tool: &str) -> String {
-    let mut name = format!("mcp__{}__{}", sanitize(server), sanitize(tool));
-    if name.len() > 64 {
-        name.truncate(64);
-    }
+    let mut name = format!("mcp__{}__{}", clean_id(server), clean_id(tool));
+    name.truncate(64);
     name
-}
-
-fn sanitize(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_are_openai_safe() {
-        assert_eq!(
-            tool_name("my server", "do/thing"),
-            "mcp__my_server__do_thing"
-        );
-    }
-
-    #[test]
-    fn loads_and_merges_configs() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join(".mcp.json"),
-            r#"{"mcpServers":{"a":{"command":"echo","args":["hi"]},"b":{"command":"x","disabled":true}}}"#,
-        )
-        .unwrap();
-        let configs = load_configs(dir.path(), true);
-        assert_eq!(configs.len(), 2);
-        let a = configs.iter().find(|(name, _)| name == "a").unwrap();
-        assert_eq!(a.1.command, "echo");
-        assert_eq!(a.1.args, vec!["hi"]);
-    }
-
-    #[test]
-    fn parses_openapi_rest_and_top_level_options() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join(".mcp.json"),
-            r#"{
-                "allowHosts": ["api.openalex.org", "api.github.com"],
-                "presets": ["hn", "crates"],
-                "cacheTtlSecs": 120,
-                "mcpServers": {
-                    "pet": {
-                        "type": "openapi",
-                        "spec": "petstore.yaml",
-                        "baseUrl": "https://pet.example/v1",
-                        "readOnly": false,
-                        "allowMethods": ["GET", "POST"],
-                        "includeTags": ["pets"],
-                        "includePaths": ["/pets/*"],
-                        "allowPrivateNet": true,
-                        "timeoutMs": 5000,
-                        "maxConcurrency": 4,
-                        "maxRetries": 2,
-                        "cacheTtlSecs": 60
-                    },
-                    "inferred_oa": {
-                        "spec": "spec.json"
-                    },
-                    "hn_rest": {
-                        "type": "rest",
-                        "baseUrl": "https://hn.algolia.com/api/v1",
-                        "endpoints": {
-                            "search": "GET /search?query&hitsPerPage:int"
-                        }
-                    },
-                    "inferred_rest": {
-                        "base_url": "https://api.example.com",
-                        "endpoints": {
-                            "items": "GET /items"
-                        }
-                    }
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let loaded = load_mcp_configs(dir.path(), true);
-        assert_eq!(
-            loaded.allow_hosts,
-            vec!["api.openalex.org", "api.github.com"]
-        );
-        assert_eq!(loaded.presets, vec!["hn", "crates"]);
-        assert_eq!(loaded.cache_ttl_secs, Some(120));
-
-        let by_name: HashMap<String, McpServerConfig> = loaded.servers.into_iter().collect();
-
-        match to_nucage_server(&by_name["pet"], loaded.cache_ttl_secs).unwrap() {
-            nucage::UpstreamServerConfig::OpenApi(cfg) => {
-                assert_eq!(cfg.spec, "petstore.yaml");
-                assert_eq!(cfg.base_url.as_deref(), Some("https://pet.example/v1"));
-                assert!(!cfg.read_only);
-                assert_eq!(cfg.allow_methods, vec!["GET", "POST"]);
-                assert_eq!(cfg.include_tags, vec!["pets"]);
-                assert_eq!(cfg.include_paths, vec!["/pets/*"]);
-                assert!(cfg.allow_private_net);
-                assert_eq!(cfg.timeout_ms, Some(5000));
-                assert_eq!(cfg.max_concurrency, Some(4));
-                assert_eq!(cfg.max_retries, Some(2));
-                assert_eq!(cfg.cache_ttl_secs, Some(60));
-            }
-            other => panic!("expected OpenApi, got {:?}", other),
-        }
-
-        match to_nucage_server(&by_name["inferred_oa"], loaded.cache_ttl_secs).unwrap() {
-            nucage::UpstreamServerConfig::OpenApi(cfg) => {
-                assert_eq!(cfg.spec, "spec.json");
-                assert!(cfg.read_only);
-                assert_eq!(cfg.cache_ttl_secs, Some(120));
-            }
-            other => panic!("expected inferred OpenApi, got {:?}", other),
-        }
-
-        match to_nucage_server(&by_name["hn_rest"], loaded.cache_ttl_secs).unwrap() {
-            nucage::UpstreamServerConfig::Rest(cfg) => {
-                assert_eq!(cfg.base_url, "https://hn.algolia.com/api/v1");
-                assert!(cfg.read_only);
-                assert_eq!(
-                    cfg.endpoints.get("search").map(String::as_str),
-                    Some("GET /search?query&hitsPerPage:int")
-                );
-                assert_eq!(cfg.cache_ttl_secs, Some(120));
-            }
-            other => panic!("expected Rest, got {:?}", other),
-        }
-
-        match to_nucage_server(&by_name["inferred_rest"], None).unwrap() {
-            nucage::UpstreamServerConfig::Rest(cfg) => {
-                assert_eq!(cfg.base_url, "https://api.example.com");
-                assert_eq!(cfg.endpoints.len(), 1);
-                assert_eq!(cfg.cache_ttl_secs, None);
-            }
-            other => panic!("expected inferred Rest, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn formats_exec_audit_telemetry() {
-        let empty = nucage::ExecAudit::default();
-        assert_eq!(format_exec_audit(&empty), None);
-
-        let big = nucage::ExecAudit {
-            upstream_calls: 14,
-            hosts: vec!["api.openalex.org".into()],
-            response_bytes: 5_033_165, // ~4.8 MB
-            output_bytes: 5_120,       // 5.0 KB
-            elapsed_ms: 3752,
-            truncated: false,
-            cache_hits: 0,
-            cpu_time_us: 0,
-            session_keys: 0,
-            os_sandbox: None,
-        };
-        assert_eq!(
-            format_exec_audit(&big).as_deref(),
-            Some("nucage: 14 calls · 4.8 MB → 5.0 KB (99.9% saved) · 3752ms")
-        );
-
-        let cached = nucage::ExecAudit {
-            upstream_calls: 1,
-            hosts: vec!["api.github.com".into()],
-            response_bytes: 2048,
-            output_bytes: 256,
-            elapsed_ms: 12,
-            truncated: false,
-            cache_hits: 3,
-            cpu_time_us: 0,
-            session_keys: 2,
-            os_sandbox: None,
-        };
-        assert_eq!(
-            format_exec_audit(&cached).as_deref(),
-            Some("nucage: 1 call · 2.0 KB → 256 B (87.5% saved) · 12ms · 3 cached · 2 cached keys")
-        );
-
-        let session_only = nucage::ExecAudit {
-            upstream_calls: 0,
-            hosts: vec![],
-            response_bytes: 0,
-            output_bytes: 128,
-            elapsed_ms: 2,
-            truncated: false,
-            cache_hits: 0,
-            cpu_time_us: 0,
-            session_keys: 1,
-            os_sandbox: None,
-        };
-        assert_eq!(
-            format_exec_audit(&session_only).as_deref(),
-            Some("nucage: 0 calls · 2ms · 1 cached key")
-        );
-    }
 }

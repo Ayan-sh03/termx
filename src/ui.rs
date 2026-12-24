@@ -4,426 +4,227 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
 static COLOR: OnceLock<bool> = OnceLock::new();
 
-/// Initialise colour support once at startup.
 pub fn init(no_color: bool, config_color: Option<bool>) {
-    let enabled = if no_color {
-        false
-    } else if let Some(force) = config_color {
-        force
-    } else if std::env::var_os("NO_COLOR").is_some() {
-        false
-    } else {
-        io::stdout().is_terminal()
-    };
-    let _ = COLOR.set(enabled);
+    let tty = || std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal();
+    let _ = COLOR.set(!no_color && config_color.unwrap_or_else(tty));
 }
-
-fn color() -> bool {
-    *COLOR.get().unwrap_or(&false)
-}
-
 pub fn paint(text: impl AsRef<str>, code: &str) -> String {
-    if color() {
-        format!("\x1b[{}m{}\x1b[0m", code, text.as_ref())
-    } else {
-        text.as_ref().to_string()
-    }
+    let (s, on) = (text.as_ref(), *COLOR.get().unwrap_or(&false));
+    let colored = on.then(|| format!("\x1b[{code}m{s}\x1b[0m"));
+    colored.unwrap_or_else(|| s.into())
 }
+macro_rules! colors {
+    ($($f:ident => $c:expr),* $(,)?) => { $(pub fn $f(t: impl AsRef<str>) -> String { paint(t, $c) })* };
+}
+colors!(bold => "1", dim => "90", cyan => "96", green => "92", yellow => "93", red => "91", magenta => "95");
 
-pub fn bold(text: impl AsRef<str>) -> String {
-    paint(text, "1")
+pub fn info(m: impl AsRef<str>) {
+    println!("{}", dim(m.as_ref()));
 }
-pub fn dim(text: impl AsRef<str>) -> String {
-    paint(text, "90")
+pub fn warn(m: impl AsRef<str>) {
+    eprintln!("{} {}", yellow("warning:"), m.as_ref());
 }
-pub fn cyan(text: impl AsRef<str>) -> String {
-    paint(text, "96")
+pub fn error(m: impl AsRef<str>) {
+    eprintln!("{} {}", red("error:"), m.as_ref());
 }
-pub fn green(text: impl AsRef<str>) -> String {
-    paint(text, "92")
+pub fn banner(model: &str, sid: &str, cwd: &str, perm: &str) {
+    let id = &sid[..sid.len().min(8)];
+    let ver = dim(format!("v{}", crate::cli::VERSION));
+    let tip = dim("Type /help for commands, !<cmd> for shell, @<file> for context.");
+    let (m, s, p, c) = (bold(model), dim("session"), dim(perm), dim("cwd"));
+    let (hd, ml, dot) = (cyan("termx"), dim("model"), dim("·"));
+    println!("{hd} {ver}\n{ml}  {m}\n{s}  {id}  {dot}  {p}\n{c}  {cwd}\n{tip}\n");
 }
-pub fn yellow(text: impl AsRef<str>) -> String {
-    paint(text, "93")
+fn opt_dim(h: String, t: &str) -> String {
+    let s = (!t.is_empty()).then(|| format!("{h} {}", dim(t)));
+    s.unwrap_or(h)
 }
-pub fn red(text: impl AsRef<str>) -> String {
-    paint(text, "91")
-}
-pub fn magenta(text: impl AsRef<str>) -> String {
-    paint(text, "95")
-}
-
-pub fn info(message: impl AsRef<str>) {
-    println!("{}", dim(message.as_ref()));
-}
-
-pub fn warn(message: impl AsRef<str>) {
-    eprintln!("{} {}", yellow("warning:"), message.as_ref());
-}
-
-pub fn error(message: impl AsRef<str>) {
-    eprintln!("{} {}", red("error:"), message.as_ref());
-}
-
-pub fn banner(model: &str, session_id: &str, cwd: &str, permission: &str) {
-    let short_id = &session_id[..session_id.len().min(8)];
-    println!(
-        "{} {}",
-        cyan("termx"),
-        dim(format!("v{}", crate::cli::VERSION))
-    );
-    println!("{}  {}", dim("model"), bold(model),);
-    println!(
-        "{}  {}  {}  {}",
-        dim("session"),
-        short_id,
-        dim("·"),
-        dim(permission)
-    );
-    println!("{}  {}", dim("cwd"), cwd);
-    println!(
-        "{}",
-        dim("Type /help for commands, !<cmd> for shell, @<file> for context.")
-    );
-    println!();
-}
-
 pub fn format_tool_start(name: &str, summary: &str) -> String {
-    if summary.is_empty() {
-        format!("{} {}", magenta("▌"), bold(name))
-    } else {
-        format!("{} {} {}", magenta("▌"), bold(name), dim(summary))
-    }
+    opt_dim(format!("{} {}", magenta("▌"), bold(name)), summary)
 }
-
 pub fn format_tool_telemetry(telemetry: &str) -> String {
-    cyan(format!("  {}", telemetry))
+    cyan(format!("  {telemetry}"))
 }
-
 pub fn format_tool_end(output: &str, is_error: bool) -> String {
-    let preview = preview_lines(output, 6);
-    if preview.trim().is_empty() {
-        return String::new();
-    }
-    preview
-        .lines()
-        .map(|line| {
-            if is_error {
-                red(format!("  {}", line))
-            } else {
-                dim(format!("  {}", line))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let (p, f) = (preview_lines(output, 6), if is_error { red } else { dim });
+    let ls: Vec<_> = p.lines().map(|l| f(format!("  {l}"))).collect();
+    let res = (!p.trim().is_empty()).then(|| ls.join("\n"));
+    res.unwrap_or_default()
 }
-
-pub fn format_tool_collapsed(
-    output: &str,
-    is_error: bool,
-    duration_ms: u128,
-    telemetry: Option<&str>,
-) -> String {
-    if is_error {
-        return format_tool_end(output, true);
+pub fn format_tool_collapsed(out: &str, err: bool, ms: u128, tel: Option<&str>) -> String {
+    match (err, tel) {
+        (true, _) => format_tool_end(out, true),
+        (_, Some(b)) => format!("  {} {}", green("✓"), cyan(b)),
+        _ => {
+            let (b, kb) = (out.len(), out.len() as f64 / 1024.0);
+            let sz = (b >= 1024).then(|| format!("{kb:.1} KB"));
+            let sz = sz.unwrap_or_else(|| format!("{b} B"));
+            let t = match ms {
+                d if d >= 1000 => format!(" · {:.1}s", d as f64 / 1000.0),
+                d if d > 0 => format!(" · {d}ms"),
+                _ => String::new(),
+            };
+            let meta = format!("{} lines · {sz}{t} (/expand)", out.lines().count());
+            format!("  {} {}", green("✓"), dim(meta))
+        }
     }
-    if let Some(badge) = telemetry {
-        return format!("  {} {}", green("✓"), cyan(badge));
-    }
-    let lines = output.lines().count();
-    let bytes = output.len();
-    let size = if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{} B", bytes)
-    };
-    let time = if duration_ms >= 1000 {
-        format!(" · {:.1}s", duration_ms as f64 / 1000.0)
-    } else if duration_ms > 0 {
-        format!(" · {}ms", duration_ms)
-    } else {
-        String::new()
-    };
-    format!(
-        "  {} {}",
-        green("✓"),
-        dim(format!("{} lines · {}{} (/expand)", lines, size, time))
-    )
 }
-
-/// Format a streaming reasoning/thinking delta in dim italic when color is enabled.
 pub fn format_reasoning_delta(text: &str) -> String {
     paint(text, "2;3")
 }
-
-/// Format live bash stdout/stderr output lines cleanly indented with a dim bar.
 pub fn format_stream_chunk(chunk: &str) -> String {
-    if chunk.is_empty() {
-        return String::new();
-    }
-    let prefix = dim("  │ ");
-    let trailing_newline = chunk.ends_with('\n');
-    let mut out = chunk
-        .lines()
-        .map(|line| format!("{}{}", prefix, line))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if trailing_newline {
-        out.push('\n');
-    }
-    out
+    let (p, nl) = (dim("  │ "), if chunk.ends_with('\n') { "\n" } else { "" });
+    let ls: Vec<_> = chunk.lines().map(|l| format!("{p}{l}")).collect();
+    let res = (!chunk.is_empty()).then(|| format!("{}{nl}", ls.join("\n")));
+    res.unwrap_or_default()
 }
-
-/// Format a compact subagent activity event line.
 pub fn format_subagent_event(label: &str, detail: &str) -> String {
-    if detail.is_empty() {
-        format!("  {} {}", dim("↳"), cyan(format!("[{}]", label)))
-    } else {
-        format!(
-            "  {} {} {}",
-            dim("↳"),
-            cyan(format!("[{}]", label)),
-            dim(detail)
-        )
-    }
+    let tag = cyan(format!("[{label}]"));
+    opt_dim(format!("  {} {tag}", dim("↳")), detail)
 }
-
-/// Summarise tool arguments for the console.
 pub fn args_summary(name: &str, args: &serde_json::Value) -> String {
-    let get = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let g = |k| args[k].as_str().unwrap_or("");
+    let t = |k, n| truncate(g(k), n);
+    let g0 = |k, fb| Some(g(k)).filter(|s| !s.is_empty()).unwrap_or(fb);
+    let skill_id = args.get("id").unwrap_or(&args["name"]);
     match name {
-        "bash" | "run_shell" => truncate(get("command"), 90),
-        "read_file" | "write_file" | "edit_file" | "insert_in_file" | "list_dir" => {
-            truncate(get("path"), 90)
-        }
-        "grep" | "search_in_files" => {
-            let path = get("path");
-            format!(
-                "{} {}",
-                truncate(get("pattern"), 60),
-                dim(if path.is_empty() { "." } else { path })
-            )
-        }
-        "glob" => format!("{} {}", truncate(get("pattern"), 60), dim(get("path"))),
-        "webfetch" => truncate(get("url"), 90),
-        "websearch" | "search_tools" => truncate(get("query"), 80),
-        "oracle" | "ask_orackle" => truncate(get("query"), 80),
-        "lsp" => format!("{} {}", get("action"), truncate(get("path"), 60)),
-        "execute_nu" => truncate(get("code"), 90),
-        "skill" => {
-            let id = args
-                .get("id")
-                .or_else(|| args.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            truncate(id, 40)
-        }
+        "bash" | "run_shell" => t("command", 90),
+        "read_file" | "write_file" | "edit_file" | "insert_in_file" | "list_dir" => t("path", 90),
+        "grep" | "search_in_files" => format!("{} {}", t("pattern", 60), dim(g0("path", "."))),
+        "glob" => format!("{} {}", t("pattern", 60), dim(g("path"))),
+        "webfetch" => t("url", 90),
+        "websearch" | "search_tools" | "oracle" | "ask_orackle" => t("query", 80),
+        "lsp" => format!("{} {}", g("action"), t("path", 60)),
+        "execute_nu" => t("code", 90),
+        "skill" => truncate(skill_id.as_str().unwrap_or(""), 40),
         "apply_patch" => {
-            let first = args
-                .get("patch")
-                .and_then(|v| v.as_str())
-                .and_then(|p| {
-                    p.lines()
-                        .find(|l| l.trim_start().starts_with("*** ") && !l.starts_with("*** Begin"))
-                        .map(|l| l.trim().to_string())
-                })
-                .unwrap_or_default();
-            truncate(&first, 80)
+            let f = |l: &&str| l.trim_start().starts_with("*** ") && !l.starts_with("*** Begin");
+            truncate(g("patch").lines().find(f).map_or("", str::trim), 80)
         }
-        "task" => format!(
-            "{} · {} · {}",
-            truncate(get("subagent_type"), 20),
-            truncate(get("description"), 40),
-            truncate(get("prompt"), 80)
-        ),
-        "todowrite" => {
-            let count = args
-                .get("todos")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            format!("{} items", count)
+        "task" => {
+            let a = t("subagent_type", 20);
+            format!("{a} · {} · {}", t("description", 40), t("prompt", 80))
         }
+        "todowrite" => format!("{} items", args["todos"].as_array().map_or(0, Vec::len)),
         _ => String::new(),
     }
 }
-
-pub fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
+pub fn truncate(s: &str, max: usize) -> String {
+    let cut = || format!("{}…", s.chars().take(max).collect::<String>());
+    let res = (s.chars().count() > max).then(cut);
+    res.unwrap_or_else(|| s.into())
 }
-
-pub fn preview_lines(text: &str, max: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= max {
-        return text.to_string();
-    }
-    let mut out = lines[..max].join("\n");
-    out.push_str(&format!("\n… ({} more lines)", lines.len() - max));
-    out
+pub fn preview_lines(s: &str, max: usize) -> String {
+    let ls: Vec<_> = s.lines().collect();
+    let (n, h) = (ls.len(), || ls[..max].join("\n"));
+    let cut = (n > max).then(|| format!("{}\n… ({} more lines)", h(), n - max));
+    cut.unwrap_or_else(|| s.into())
 }
-
-pub fn format_usage(usage: &crate::types::Usage) -> String {
-    if usage.is_zero() {
-        return "n/a".to_string();
-    }
-    format!(
-        "{} in / {} out / {} total ({} requests)",
-        usage.prompt_tokens, usage.completion_tokens, usage.total_tokens, usage.requests
-    )
+pub fn format_usage(u: &crate::types::Usage) -> String {
+    let (p, c) = (u.prompt_tokens, u.completion_tokens);
+    let d = || format_usage_detailed(p, c, u.total_tokens, u.requests, 0, 0, None);
+    (!u.is_zero()).then(d).unwrap_or_else(|| "n/a".into())
 }
-
-/// Format token usage including optional prompt-cache counters and context utilization percentage.
 #[allow(clippy::too_many_arguments)]
 pub fn format_usage_detailed(
-    prompt: u64,
-    completion: u64,
-    total: u64,
-    requests: u64,
-    cache_read: u64,
-    cache_write: u64,
-    context_pct: Option<u8>,
+    p: u64,
+    c: u64,
+    t: u64,
+    r: u64,
+    cr: u64,
+    cw: u64,
+    ctx: Option<u8>,
 ) -> String {
-    if prompt == 0
-        && completion == 0
-        && total == 0
-        && requests == 0
-        && cache_read == 0
-        && cache_write == 0
-    {
-        return "n/a".to_string();
+    if [p, c, t, r, cr, cw] == [0; 6] {
+        return "n/a".into();
     }
-    let mut out = format!(
-        "{} in / {} out / {} total ({} requests)",
-        prompt, completion, total, requests
-    );
-    if cache_read > 0 || cache_write > 0 {
-        let mut cache_parts = Vec::new();
-        if cache_read > 0 {
-            cache_parts.push(format!("{} read", cache_read));
-        }
-        if cache_write > 0 {
-            cache_parts.push(format!("{} write", cache_write));
-        }
-        out.push_str(&format!(" · cache {}", cache_parts.join(" / ")));
-    }
-    if let Some(pct) = context_pct {
-        out.push_str(&format!(" · ctx {}%", pct));
-    }
-    out
+    let cache = match (cr > 0, cw > 0) {
+        (true, true) => format!(" · cache {cr} read / {cw} write"),
+        (true, false) => format!(" · cache {cr} read"),
+        (false, true) => format!(" · cache {cw} write"),
+        _ => String::new(),
+    };
+    let cstr = ctx.map_or(String::new(), |pct| format!(" · ctx {pct}%"));
+    format!("{p} in / {c} out / {t} total ({r} requests){cache}{cstr}")
 }
-
 pub fn clear_screen() {
     print!("\x1b[2J\x1b[H");
     let _ = io::stdout().flush();
 }
 
 /// Live braille terminal spinner that pauses cleanly around streamed output.
-pub struct Loader {
-    active: AtomicBool,
-    stop: AtomicBool,
-    tty: bool,
-    label: Mutex<String>,
-    started: Mutex<Instant>,
-}
-
+pub struct Loader(AtomicBool, AtomicBool, bool, Mutex<(String, Instant)>);
 impl Loader {
-    /// Start a spinner task when `enabled && stdout.is_terminal()`.
-    /// Pass an empty `initial_label` to create the loader paused until [`Self::set_label`].
-    pub fn start(enabled: bool, initial_label: &str) -> Arc<Self> {
+    pub fn start(enabled: bool, label: &str) -> Arc<Self> {
         let tty = enabled && io::stdout().is_terminal();
-        let active = !initial_label.is_empty();
-        let loader = Arc::new(Self {
-            active: AtomicBool::new(active),
-            stop: AtomicBool::new(false),
-            tty,
-            label: Mutex::new(initial_label.to_string()),
-            started: Mutex::new(Instant::now()),
-        });
+        let (a, s) = (AtomicBool::new(!label.is_empty()), AtomicBool::new(false));
+        let loader = Arc::new(Self(a, s, tty, Mutex::new((label.into(), Instant::now()))));
         if tty && let Ok(handle) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&loader);
             handle.spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(80));
-                let mut idx = 0usize;
+                let (mut tick, mut i) = (tokio::time::interval(Duration::from_millis(80)), 0usize);
                 loop {
                     tick.tick().await;
-                    let Some(loader) = weak.upgrade() else {
+                    let Some(l) = weak.upgrade().filter(|l| !l.1.load(Ordering::Relaxed)) else {
                         break;
                     };
-                    if loader.stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if !loader.active.load(Ordering::Relaxed) {
+                    if !l.0.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let frame = SPINNER_FRAMES[idx % SPINNER_FRAMES.len()];
-                    idx = idx.wrapping_add(1);
-                    let label = loader.label.lock().map(|g| g.clone()).unwrap_or_default();
-                    let secs = loader
-                        .started
-                        .lock()
-                        .map(|s| s.elapsed().as_secs_f64())
-                        .unwrap_or(0.0);
-                    let line = if secs >= 2.0 {
-                        format!(
-                            "\r\x1b[2K{} {} {}",
-                            cyan(frame),
-                            dim(label),
-                            dim(format!("{:.1}s", secs))
-                        )
-                    } else {
-                        format!("\r\x1b[2K{} {}", cyan(frame), dim(label))
+                    let f = SPINNER_FRAMES[i % SPINNER_FRAMES.len()];
+                    i = i.wrapping_add(1);
+                    let (lbl, s) = match l.3.lock() {
+                        Ok(g) => (g.0.clone(), g.1.elapsed().as_secs_f64()),
+                        _ => (String::new(), 0.0),
                     };
-                    print!("{}", line);
+                    let ts = dim(format!("{s:.1}s"));
+                    let suf = if s >= 2.0 {
+                        format!(" {ts}")
+                    } else {
+                        String::new()
+                    };
+                    print!("\r\x1b[2K{} {}{suf}", cyan(f), dim(lbl));
                     let _ = io::stdout().flush();
                 }
             });
         }
         loader
     }
-
-    /// Update the spinner label and resume displaying if paused.
-    pub fn set_label(&self, label: &str) {
-        if self.stop.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Ok(mut g) = self.label.lock() {
-            *g = label.to_string();
-        }
-        if !self.active.swap(true, Ordering::SeqCst)
-            && let Ok(mut s) = self.started.lock()
-        {
-            *s = Instant::now();
-        }
-    }
-
-    /// Pause the spinner and immediately clear the terminal line.
-    pub fn pause(&self) {
-        if self.active.swap(false, Ordering::SeqCst) && self.tty {
+    fn clear_line(&self) {
+        if self.2 {
             print!("\r\x1b[2K");
             let _ = io::stdout().flush();
         }
     }
-
-    /// Stop the spinner task permanently and clear the terminal line.
+    pub fn set_label(&self, label: &str) {
+        if self.1.load(Ordering::Relaxed) {
+            return;
+        }
+        let reset = !self.0.swap(true, Ordering::SeqCst);
+        if let Ok(mut g) = self.3.lock() {
+            g.0 = label.into();
+            if reset {
+                g.1 = Instant::now();
+            }
+        }
+    }
+    pub fn pause(&self) {
+        if self.0.swap(false, Ordering::SeqCst) {
+            self.clear_line();
+        }
+    }
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.1.store(true, Ordering::SeqCst);
         self.pause();
     }
 }
-
 impl Drop for Loader {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if *self.active.get_mut() && self.tty {
-            print!("\r\x1b[2K");
-            let _ = io::stdout().flush();
+        self.1.store(true, Ordering::SeqCst);
+        if *self.0.get_mut() {
+            self.clear_line();
         }
     }
 }
