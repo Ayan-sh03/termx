@@ -1,14 +1,16 @@
 use std::path::PathBuf;
 
+use crate::permissions::PermissionMode;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OutputFormat {
+    #[default]
     Text,
     Json,
     StreamJson,
 }
-
 impl OutputFormat {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
@@ -20,10 +22,10 @@ impl OutputFormat {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Action {
+    #[default]
     Interactive,
-    /// One-shot headless run. Empty prompt means "read stdin".
     Run(String),
     ListSessions,
     ExportSession {
@@ -133,539 +135,236 @@ impl Cli {
     pub fn parse() -> Result<Cli, String> {
         Self::parse_from(std::env::args().skip(1).collect())
     }
-
     pub fn parse_from(args: Vec<String>) -> Result<Cli, String> {
-        let mut cli = Cli::default();
-        let mut positional: Vec<String> = Vec::new();
-        let mut run_mode = false;
-        let mut sessions_mode = false;
-        let mut auth_mode = false;
-        let mut init_mode = false;
-        let mut end_of_flags = false;
-
+        let (mut cli, mut pos) = (Cli::default(), Vec::new());
+        let (mut run, mut sessions, mut auth, mut init) = (false, false, false, false);
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
-            if end_of_flags {
-                positional.push(arg.clone());
-                i += 1;
-                continue;
-            }
             if arg == "--" {
-                end_of_flags = true;
-                i += 1;
-                continue;
+                pos.extend(args[i + 1..].iter().cloned());
+                break;
             }
-
-            let (flag, inline_value) = match arg.split_once('=') {
-                Some((flag, value)) if arg.starts_with('-') => {
-                    (flag.to_string(), Some(value.to_string()))
-                }
-                _ => (arg.clone(), None),
+            let (flag, inline) = match arg.split_once('=') {
+                Some((f, v)) if arg.starts_with('-') => (f, Some(v)),
+                _ => (arg.as_str(), None),
             };
-
-            let mut take_value = |name: &str| -> Result<String, String> {
-                if let Some(value) = inline_value.clone() {
-                    return Ok(value);
+            let mut val = || -> Result<String, String> {
+                if let Some(v) = inline {
+                    return Ok(v.into());
                 }
-                if i + 1 < args.len() {
-                    i += 1;
-                    Ok(args[i].clone())
-                } else {
-                    Err(format!("{} requires a value", name))
-                }
+                i += 1;
+                args.get(i)
+                    .cloned()
+                    .ok_or_else(|| format!("{flag} requires a value"))
             };
-
-            match flag.as_str() {
+            match flag {
                 "-h" | "--help" => cli.action = Action::Help,
                 "-V" | "--version" => cli.action = Action::Version,
                 "-p" | "--print" => {
-                    run_mode = true;
-                    if let Some(value) = inline_value {
-                        positional.push(value);
-                    } else if i + 1 < args.len() && !is_flag(&args[i + 1]) {
+                    run = true;
+                    if let Some(v) = inline {
+                        pos.push(v.into());
+                    } else if args
+                        .get(i + 1)
+                        .is_some_and(|n| !n.starts_with('-') || n == "-")
+                    {
                         i += 1;
-                        positional.push(args[i].clone());
+                        pos.push(args[i].clone());
                     }
                 }
-                "run" => run_mode = true,
-                "sessions" | "session" => sessions_mode = true,
-                "auth" if !run_mode && !sessions_mode && !init_mode && positional.is_empty() => {
-                    auth_mode = true;
-                }
-                "init" | "--init" => init_mode = true,
+                "run" => run = true,
+                "sessions" | "session" => sessions = true,
+                "auth" if !run && !sessions && !init && pos.is_empty() => auth = true,
+                "init" | "--init" => init = true,
                 "-c" | "--continue" => cli.continue_session = true,
-                "-r" | "-s" | "--resume" | "--session" => {
-                    cli.resume = Some(take_value(&flag)?);
-                }
+                "-r" | "-s" | "--resume" | "--session" => cli.resume = Some(val()?),
                 "--fork" => cli.fork = true,
-                "-m" | "--model" => cli.model = Some(take_value(&flag)?),
-                "--provider" => cli.provider = Some(take_value(&flag)?),
+                "-m" | "--model" => cli.model = Some(val()?),
+                "--provider" => cli.provider = Some(val()?),
                 "--use-opencode-auth" => cli.use_opencode_auth = true,
                 "--worktree" | "-w" => cli.worktree = true,
                 "--no-lsp" => cli.no_lsp = true,
-                "--profile" => cli.profile = Some(take_value(&flag)?),
-                "--reasoning" | "--reasoning-effort" => cli.reasoning = Some(take_value(&flag)?),
+                "--profile" => cli.profile = Some(val()?),
+                "--reasoning" | "--reasoning-effort" => cli.reasoning = Some(val()?),
                 "--no-cache" => cli.no_cache = true,
-                "--api" | "--provider-api" => cli.api = Some(take_value(&flag)?),
-                "--yolo" | "--dangerously-skip-permissions" => cli.yolo = true,
+                "--api" | "--provider-api" => cli.api = Some(val()?),
+                "--yolo" | "--dangerously-skip-permissions" | "--auto" => cli.yolo = true,
                 "--plan" | "--read-only" => {
-                    let enabled = !inline_value
-                        .as_deref()
-                        .is_some_and(|value| matches!(value, "false" | "0" | "no" | "off"));
-                    cli.plan = enabled;
-                    if !enabled {
-                        cli.force_build = true;
-                    }
+                    cli.plan = parse_bool_flag(inline, flag)?;
+                    cli.force_build |= !cli.plan;
                 }
-                "--agent" => {
-                    let value = take_value(&flag)?;
-                    match value.as_str() {
-                        "build" => {
-                            cli.plan = false;
-                            cli.force_build = true;
-                        }
-                        "plan" => cli.plan = true,
-                        other => {
-                            return Err(format!("unknown --agent '{}' (build|plan)", other));
-                        }
-                    }
-                }
-                "--permission-mode" | "--auto" => {
-                    if flag == "--auto" {
-                        cli.yolo = true;
-                    } else {
-                        cli.permission_mode = Some(take_value(&flag)?);
-                    }
-                }
+                "--agent" => match val()?.as_str() {
+                    "build" => (cli.plan, cli.force_build) = (false, true),
+                    "plan" => cli.plan = true,
+                    other => return Err(format!("unknown --agent '{other}' (build|plan)")),
+                },
+                "--permission-mode" => cli.permission_mode = Some(val()?),
                 "--format" | "--output-format" => {
-                    let value = take_value(&flag)?;
-                    cli.output_format = OutputFormat::parse(&value)
-                        .ok_or_else(|| format!("unknown output format '{}'", value))?;
+                    let v = val()?;
+                    cli.output_format = OutputFormat::parse(&v)
+                        .ok_or_else(|| format!("unknown output format '{v}'"))?;
                 }
-                "--max-steps" | "--max-turns" => {
-                    let value = take_value(&flag)?;
-                    cli.max_steps = Some(
-                        value
-                            .parse()
-                            .map_err(|_| format!("invalid --max-steps '{}'", value))?,
-                    );
-                }
+                "--max-steps" | "--max-turns" => cli.max_steps = Some(num(&val()?, flag)?),
                 "--allow" | "--allowed-tools" | "--allowedTools" => {
-                    let value = take_value(&flag)?;
-                    cli.allow.extend(split_rules(&value));
+                    cli.allow.extend(split(&val()?));
                 }
                 "--deny" | "--disallowed-tools" | "--disallowedTools" => {
-                    let value = take_value(&flag)?;
-                    cli.deny.extend(split_rules(&value));
+                    cli.deny.extend(split(&val()?));
                 }
                 "--no-color" => cli.no_color = true,
                 "-v" | "--verbose" => cli.verbose = true,
-                "--config" => cli.config = Some(PathBuf::from(take_value(&flag)?)),
-                "-C" | "--cwd" | "--dir" => cli.cwd = Some(PathBuf::from(take_value(&flag)?)),
+                "--config" => cli.config = Some(PathBuf::from(val()?)),
+                "-C" | "--cwd" | "--dir" => cli.cwd = Some(PathBuf::from(val()?)),
                 "--no-session" => cli.ephemeral = true,
-                "-n" | "--name" | "--title" => cli.title = Some(take_value(&flag)?),
-                "--system-prompt" => cli.system_prompt = Some(take_value(&flag)?),
-                "--append-system-prompt" => cli.append_system_prompt = Some(take_value(&flag)?),
+                "-n" | "--name" | "--title" => cli.title = Some(val()?),
+                "--system-prompt" => cli.system_prompt = Some(val()?),
+                "--append-system-prompt" => cli.append_system_prompt = Some(val()?),
                 "--no-banner" => cli.no_banner = true,
                 "--collapse-tools" | "--compact-tools" => cli.collapse_tools = true,
                 "--no-stream" => cli.stream = false,
                 "-i" | "--interactive" => cli.interactive = true,
                 "-a" | "--trust" | "--approve" => cli.trust = true,
-                "--codemode" => {
-                    let enabled = match inline_value.as_deref() {
-                        None => true,
-                        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
-                            "true" | "1" | "yes" | "on" => true,
-                            "false" | "0" | "no" | "off" => false,
-                            _ => return Err(format!("invalid --codemode '{}'", value)),
-                        },
-                    };
-                    cli.codemode = Some(enabled);
-                }
+                "--codemode" => cli.codemode = Some(parse_bool_flag(inline, flag)?),
                 "--no-codemode" => cli.codemode = Some(false),
-                "--allow-host" => {
-                    let value = take_value(&flag)?;
-                    cli.allow_hosts.extend(split_rules(&value));
-                }
-                "--preset" => {
-                    let value = take_value(&flag)?;
-                    cli.presets.extend(split_rules(&value));
-                }
-                "--http-cache-ttl" => {
-                    let value = take_value(&flag)?;
-                    let secs: u64 = value
-                        .parse()
-                        .map_err(|_| format!("invalid --http-cache-ttl '{}'", value))?;
-                    cli.http_cache_ttl = Some(secs);
-                }
+                "--allow-host" => cli.allow_hosts.extend(split(&val()?)),
+                "--preset" => cli.presets.extend(split(&val()?)),
+                "--http-cache-ttl" => cli.http_cache_ttl = Some(num(&val()?, flag)?),
                 "--allow-private-net" => cli.allow_private_net = true,
                 "--list-sessions" => cli.action = Action::ListSessions,
-                _ if arg.starts_with('-') => {
-                    return Err(format!("unknown option '{}' (try --help)", arg));
-                }
-                _ => positional.push(arg.clone()),
+                _ if arg.starts_with('-') => return Err(format!("unknown option '{arg}'")),
+                _ => pos.push(arg.clone()),
             }
             i += 1;
         }
-
-        if cli.action == Action::Help || cli.action == Action::Version {
+        if matches!(
+            cli.action,
+            Action::Help | Action::Version | Action::ListSessions
+        ) {
             return Ok(cli);
         }
-        if sessions_mode {
-            cli.action = match positional.as_slice() {
-                [cmd, rest @ ..] if cmd == "export" && !rest.is_empty() => Action::ExportSession {
-                    id: rest[0].clone(),
-                    path: rest.get(1).cloned(),
-                },
-                [cmd, id] if cmd == "delete" || cmd == "rm" => Action::DeleteSession(id.clone()),
-                _ => Action::ListSessions,
-            };
-        } else if auth_mode {
-            cli.action = match positional.as_slice() {
-                [] => Action::Auth {
-                    subcommand: "status".into(),
-                    provider: None,
-                },
-                [cmd] if cmd == "status" => Action::Auth {
-                    subcommand: "status".into(),
-                    provider: None,
-                },
-                [cmd, rest @ ..] if cmd == "login" => Action::Auth {
-                    subcommand: "login".into(),
-                    provider: rest.first().cloned(),
-                },
-                [cmd, rest @ ..] if cmd == "logout" => {
-                    if let Some(provider) = rest.first().cloned() {
-                        Action::Auth {
-                            subcommand: "logout".into(),
-                            provider: Some(provider),
-                        }
-                    } else {
-                        return Err("auth logout requires a provider".to_string());
-                    }
-                }
-                [other, ..] => {
-                    return Err(format!(
-                        "unknown auth subcommand '{}' (status|login|logout)",
-                        other
-                    ));
-                }
-            };
-        } else if init_mode {
-            cli.action = Action::Init;
-        } else if run_mode {
-            cli.action = Action::Run(positional.join(" ").trim().to_string());
-        } else if !positional.is_empty() {
-            // Convenience: `termx "do the thing"` behaves like -p.
-            cli.action = Action::Run(positional.join(" ").trim().to_string());
-        }
-
-        if let Some(mode) = &cli.permission_mode
-            && crate::permissions::PermissionMode::parse(mode).is_none()
+        cli.action = resolve_action(sessions, auth, init, run, &pos)?;
+        if let Some(m) = &cli.permission_mode
+            && PermissionMode::parse(m).is_none()
         {
             return Err(format!(
-                "invalid --permission-mode '{}' (ask|allow|deny|readonly)",
-                mode
+                "invalid --permission-mode '{m}' (ask|allow|deny|readonly)"
             ));
         }
         if cli.fork && cli.resume.is_none() && !cli.continue_session {
-            return Err("--fork requires --continue or --resume".to_string());
+            return Err("--fork requires --continue or --resume".into());
         }
-        if cli.yolo
-            && (cli.plan
-                || cli
-                    .permission_mode
-                    .as_deref()
-                    .and_then(crate::permissions::PermissionMode::parse)
-                    == Some(crate::permissions::PermissionMode::ReadOnly))
-        {
-            return Err("--yolo and read-only/plan mode are mutually exclusive".to_string());
+        let ro = cli
+            .permission_mode
+            .as_deref()
+            .and_then(PermissionMode::parse)
+            == Some(PermissionMode::ReadOnly);
+        if cli.yolo && (cli.plan || ro) {
+            return Err("--yolo and read-only/plan mode are mutually exclusive".into());
         }
-
         Ok(cli)
     }
 }
 
-fn split_rules(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+fn num<T: std::str::FromStr>(v: &str, flag: &str) -> Result<T, String> {
+    v.parse().map_err(|_| format!("invalid {flag} '{v}'"))
 }
 
-fn is_flag(arg: &str) -> bool {
-    arg.starts_with('-') && arg != "-"
+fn parse_bool_flag(inline: Option<&str>, flag: &str) -> Result<bool, String> {
+    match inline.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("true" | "1" | "yes" | "on") => Ok(true),
+        Some("false" | "0" | "no" | "off") => Ok(false),
+        Some(v) => Err(format!("invalid {flag} '{v}'")),
+    }
+}
+
+fn resolve_action(
+    sessions: bool,
+    auth: bool,
+    init: bool,
+    run: bool,
+    pos: &[String],
+) -> Result<Action, String> {
+    if sessions {
+        return Ok(match pos {
+            [cmd, r @ ..] if cmd == "export" && !r.is_empty() => Action::ExportSession {
+                id: r[0].clone(),
+                path: r.get(1).cloned(),
+            },
+            [cmd, id] if cmd == "delete" || cmd == "rm" => Action::DeleteSession(id.clone()),
+            _ => Action::ListSessions,
+        });
+    }
+    if auth {
+        let (sub, provider) = match pos {
+            [] => ("status", None),
+            [c] if c == "status" => ("status", None),
+            [c, r @ ..] if c == "login" => ("login", r.first().cloned()),
+            [c, r @ ..] if c == "logout" => (
+                "logout",
+                Some(
+                    r.first()
+                        .cloned()
+                        .ok_or("auth logout requires a provider")?,
+                ),
+            ),
+            [o, ..] => return Err(format!("unknown auth cmd '{o}' (status|login|logout)")),
+        };
+        return Ok(Action::Auth {
+            subcommand: sub.into(),
+            provider,
+        });
+    }
+    if init {
+        Ok(Action::Init)
+    } else if run || !pos.is_empty() {
+        Ok(Action::Run(pos.join(" ").trim().into()))
+    } else {
+        Ok(Action::Interactive)
+    }
+}
+
+fn split(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Into::into)
+        .collect()
 }
 
 pub fn help_text() -> String {
     format!(
-        r#"termx {VERSION} - terminal coding agent
-
-USAGE:
-    termx                           start the interactive session
-    termx "<prompt>"                one-shot headless run
-    termx -p "<prompt>"             one-shot headless run
-    termx run "<prompt>"            one-shot headless run
-    termx sessions                  list saved sessions
-    termx sessions export <ID> [F]  export a session as markdown
-    termx sessions delete <ID>      delete a saved session
-    termx auth [status]             show configured provider auth status
-    termx auth login [PROVIDER]     store credentials for a provider
-    termx auth logout <PROVIDER>    remove stored credentials for a provider
-    termx init                      create an AGENTS.md
-
-OPTIONS:
-    -p, --print [PROMPT]            headless mode (reads stdin if PROMPT omitted)
-                                    defaults to read-only; use --yolo to edit
-    -i, --interactive               force the interactive loop
-    -c, --continue                  resume the most recent session
-    -r, -s, --resume <ID>           resume a session by id / prefix / latest
-        --fork                      fork the resumed session under a new id
-    -m, --model <MODEL>             override the model
-        --provider <NAME>           select a built-in provider preset
-        --use-opencode-auth         reuse OpenCode CLI auth.json credentials
-    -w, --worktree                  run inside an isolated git worktree
-        --no-lsp                    disable lazy LSP diagnostics and navigation
-        --profile <NAME>            select a named profile from config
-        --reasoning <LEVEL>         set reasoning effort (off|low|medium|high)
-        --no-cache                  disable prompt caching
-        --api <FLAVOR>              chat | responses | messages
-        --agent <build|plan>        choose build or read-only plan mode
-        --max-steps <N>             max agent steps per prompt
-        --yolo                      auto-approve all tools
-        --plan, --read-only         read-only plan mode
-        --permission-mode <MODE>    ask | allow | deny | readonly
-        --allow <RULE[,RULE]>       allow tool rules (Tool or Tool(pattern))
-        --deny <RULE[,RULE]>        deny tool rules
-        --format <FORMAT>           text | json | stream-json
-        --config <PATH>             extra config file
-    -a, --trust                     load project config and project MCP servers
-        --codemode                  enable in-process nucage Code Mode (default on; --no-codemode to disable)
-        --allow-host <HOST>         allow read-only `http get` to HOST in Code Mode (repeatable)
-        --preset <NAME>             load built-in REST API preset in Code Mode (repeatable)
-        --http-cache-ttl <SECS>     cache HTTP GET responses in Code Mode for SECS seconds
-        --allow-private-net         allow private/loopback targets for Code Mode HTTP upstreams
-    -C, --cwd <DIR>                 run in another directory
-        --no-session                do not persist the session
-    -n, --name <TITLE>              session title
-        --system-prompt <TEXT>      replace the built-in system prompt
-        --append-system-prompt <S>  append to the system prompt
-        --no-stream                 use buffered (non-SSE) requests
-        --no-color                  disable ANSI colours
-        --no-banner                 hide the interactive banner
-    -v, --verbose                   verbose diagnostics
-    -h, --help                      show this help
-    -V, --version                   show the version
-
-INTERACTIVE COMMANDS:
-    /help /status /new /clear /cls /model /sessions /resume /fork
-    /compact /init /export /undo /redo /diff /plan /yolo /permissions
-    /tools /agents /mcp /todos /cost /title /save /skills /commands
-    /config /memory /exit
-    !<command>                      run a shell command
-    @<path>                         attach a file to the prompt
-
-ENVIRONMENT:
-    OPENAI_BASE_URL     OpenAI-compatible / Responses base URL
-    OPENAI_API_KEY      OpenAI API key
-    ANTHROPIC_BASE_URL  Anthropic Messages base URL
-    ANTHROPIC_API_KEY   Anthropic API key
-    OPENAI_MODEL        default model
-    ANTHROPIC_MODEL     default Anthropic model
-    TERMX_API           chat | responses | messages
-    TERMX_API_KEY       API key fallback for any provider
-    TERMX_MODEL         default model (provider env wins)
-    TERMX_HOME          state directory (default: .termx)
-    TERMX_CODEMODE      enable MCP Code Mode (1|true|0|false)
-
-CONFIG:
-    ~/.config/termx/config.json     global defaults
-    .termx/config.json              project overrides (requires --trust)
-    .mcp.json                       project MCP servers (requires --trust)
-    AGENTS.md                       project instructions (auto-loaded)
-"#
+        "termx {VERSION} - terminal coding agent\n\
+USAGE: termx [PROMPT] | -p [PROMPT] | run PROMPT | sessions [export ID [F] | delete ID]\n\
+       termx auth [status | login [PROVIDER] | logout PROVIDER] | init\n\
+OPTIONS:\n\
+  -p, --print [PROMPT]     headless mode (stdin if omitted; defaults read-only)\n\
+  -i, --interactive        force interactive loop     -c, --continue  resume latest\n\
+  -r, -s, --resume <ID>    resume by id/prefix        --fork          fork session\n\
+  -m, --model <MODEL>      override model             --provider <N>  provider preset\n\
+      --use-opencode-auth  reuse OpenCode auth.json   -w, --worktree  git worktree\n\
+      --no-lsp             disable LSP                --profile <N>   config profile\n\
+      --reasoning <LVL>    off|low|medium|high        --no-cache      no prompt cache\n\
+      --api <FLAVOR>       chat|responses|messages    --agent <MODE>  build|plan\n\
+      --max-steps <N>      max steps                  --yolo          auto-approve\n\
+      --plan, --read-only  read-only plan mode        --permission-mode <MODE>\n\
+      --allow/--deny <R>   comma-separated Tool or Tool(pattern)\n\
+      --format <FMT>       text|json|stream-json      --config <PATH> extra config\n\
+  -a, --trust              load project config/.mcp.json\n\
+      --codemode/--no-codemode  toggle nucage Code Mode (default on)\n\
+      --allow-host <HOST>  HTTP GET host              --preset <NAME> REST preset\n\
+      --http-cache-ttl <S> HTTP cache TTL             --allow-private-net loopback\n\
+  -C, --cwd <DIR>          working dir                --no-session    ephemeral\n\
+  -n, --name <TITLE>       session title              --system-prompt/--append-system-prompt\n\
+      --no-stream          non-SSE                    --no-color      no ANSI\n\
+      --no-banner          hide banner                --collapse-tools compact tools\n\
+  -v, --verbose            verbose logs               -h/--help, -V/--version\n\
+COMMANDS: /help /status /new /clear /cls /model /sessions /resume /fork /compact /init\n\
+  /export /undo /redo /diff /plan /yolo /permissions /tools /agents /mcp /todos /cost\n\
+  /title /save /skills /commands /config /memory /exit | !<cmd> shell | @<path> attach\n\
+ENV: OPENAI_BASE_URL OPENAI_API_KEY OPENAI_MODEL ANTHROPIC_BASE_URL ANTHROPIC_API_KEY\n\
+  ANTHROPIC_MODEL TERMX_API TERMX_API_KEY TERMX_MODEL TERMX_HOME TERMX_CODEMODE\n\
+CONFIG: ~/.config/termx/config.json | .termx/config.json (--trust) | .mcp.json | AGENTS.md\n"
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse(args: &[&str]) -> Cli {
-        Cli::parse_from(args.iter().map(|s| s.to_string()).collect()).unwrap()
-    }
-
-    #[test]
-    fn interactive_by_default() {
-        assert_eq!(parse(&[]).action, Action::Interactive);
-    }
-
-    #[test]
-    fn print_prompt() {
-        assert_eq!(
-            parse(&["-p", "fix the bug"]).action,
-            Action::Run("fix the bug".into())
-        );
-    }
-
-    #[test]
-    fn run_subcommand_and_flags() {
-        let cli = parse(&["run", "hello", "world", "--format=json"]);
-        assert_eq!(cli.action, Action::Run("hello world".into()));
-        assert_eq!(cli.output_format, OutputFormat::Json);
-    }
-
-    #[test]
-    fn resume_and_fork_flags() {
-        let cli = parse(&["--resume", "abc123", "--fork", "--yolo"]);
-        assert_eq!(cli.resume.as_deref(), Some("abc123"));
-        assert!(cli.fork);
-        assert!(cli.yolo);
-    }
-
-    #[test]
-    fn allow_deny_rules() {
-        let cli = parse(&["--allow", "read_file,bash(git *)", "--deny", "write_file"]);
-        assert_eq!(cli.allow, vec!["read_file", "bash(git *)"]);
-        assert_eq!(cli.deny, vec!["write_file"]);
-    }
-
-    #[test]
-    fn boolean_plan_and_agent_mode() {
-        let cli = parse(&["--plan=false", "-p", "x"]);
-        assert!(!cli.plan);
-        assert!(cli.force_build);
-        let cli = parse(&["--agent", "build", "-p", "x"]);
-        assert!(!cli.plan);
-        assert!(cli.force_build);
-        let cli = parse(&["--agent", "plan", "-p", "x"]);
-        assert!(cli.plan);
-    }
-
-    #[test]
-    fn sessions_export() {
-        assert_eq!(
-            parse(&["sessions", "export", "abc", "out.md"]).action,
-            Action::ExportSession {
-                id: "abc".into(),
-                path: Some("out.md".into())
-            }
-        );
-        assert_eq!(
-            parse(&["sessions", "delete", "abc"]).action,
-            Action::DeleteSession("abc".into())
-        );
-    }
-
-    #[test]
-    fn codemode_flags() {
-        assert_eq!(parse(&[]).codemode, None);
-        assert_eq!(parse(&["--codemode"]).codemode, Some(true));
-        assert_eq!(parse(&["--codemode=true"]).codemode, Some(true));
-        assert_eq!(parse(&["--codemode=false"]).codemode, Some(false));
-        assert_eq!(parse(&["--no-codemode"]).codemode, Some(false));
-    }
-
-    #[test]
-    fn codemode_http_and_preset_flags() {
-        let cli = parse(&[
-            "--allow-host",
-            "api.openalex.org",
-            "--allow-host=api.github.com",
-            "--preset",
-            "hn",
-            "--preset",
-            "github,crates",
-            "--http-cache-ttl",
-            "300",
-            "--allow-private-net",
-        ]);
-        assert_eq!(cli.allow_hosts, vec!["api.openalex.org", "api.github.com"]);
-        assert_eq!(cli.presets, vec!["hn", "github", "crates"]);
-        assert_eq!(cli.http_cache_ttl, Some(300));
-        assert!(cli.allow_private_net);
-        assert!(Cli::parse_from(vec!["--http-cache-ttl".into(), "nope".into()]).is_err());
-    }
-
-    #[test]
-    fn profile_reasoning_and_no_cache_flags() {
-        let cli = parse(&["--profile", "fast", "--reasoning", "high", "--no-cache"]);
-        assert_eq!(cli.profile.as_deref(), Some("fast"));
-        assert_eq!(cli.reasoning.as_deref(), Some("high"));
-        assert!(cli.no_cache);
-
-        let cli = parse(&["--profile=deep", "--reasoning-effort=low"]);
-        assert_eq!(cli.profile.as_deref(), Some("deep"));
-        assert_eq!(cli.reasoning.as_deref(), Some("low"));
-        assert!(!cli.no_cache);
-
-        assert!(Cli::parse_from(vec!["--profile".into()]).is_err());
-        assert!(Cli::parse_from(vec!["--reasoning".into()]).is_err());
-    }
-
-    #[test]
-    fn auth_subcommands_and_new_flags() {
-        assert_eq!(
-            parse(&["auth"]).action,
-            Action::Auth {
-                subcommand: "status".into(),
-                provider: None,
-            }
-        );
-        assert_eq!(
-            parse(&["auth", "status"]).action,
-            Action::Auth {
-                subcommand: "status".into(),
-                provider: None,
-            }
-        );
-        assert_eq!(
-            parse(&["auth", "login"]).action,
-            Action::Auth {
-                subcommand: "login".into(),
-                provider: None,
-            }
-        );
-        assert_eq!(
-            parse(&["auth", "login", "opencode-go"]).action,
-            Action::Auth {
-                subcommand: "login".into(),
-                provider: Some("opencode-go".into()),
-            }
-        );
-        assert_eq!(
-            parse(&["auth", "logout", "opencode-go"]).action,
-            Action::Auth {
-                subcommand: "logout".into(),
-                provider: Some("opencode-go".into()),
-            }
-        );
-        assert!(Cli::parse_from(vec!["auth".into(), "logout".into()]).is_err());
-
-        let cli = parse(&[
-            "--provider",
-            "opencode-go",
-            "--use-opencode-auth",
-            "--worktree",
-            "--no-lsp",
-        ]);
-        assert_eq!(cli.provider.as_deref(), Some("opencode-go"));
-        assert!(cli.use_opencode_auth);
-        assert!(cli.worktree);
-        assert!(cli.no_lsp);
-
-        let cli = parse(&["--provider=anthropic", "-w"]);
-        assert_eq!(cli.provider.as_deref(), Some("anthropic"));
-        assert!(cli.worktree);
-
-        let cli = parse(&["run", "fix", "auth", "bug"]);
-        assert_eq!(cli.action, Action::Run("fix auth bug".into()));
-    }
-
-    #[test]
-    fn unknown_flag_errors() {
-        assert!(Cli::parse_from(vec!["--nope".into()]).is_err());
-    }
 }

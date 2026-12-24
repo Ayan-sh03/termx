@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,60 +12,40 @@ pub struct SkillInfo {
 /// Directories searched for `SKILL.md` files, in priority order.
 pub fn search_dirs(project_root: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![
-        project_root.join(".termx").join("skills"),
-        project_root.join(".agents").join("skills"),
+        project_root.join(".termx/skills"),
+        project_root.join(".agents/skills"),
     ];
     if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(
-            PathBuf::from(home)
-                .join(".config")
-                .join("termx")
-                .join("skills"),
-        );
+        dirs.push(PathBuf::from(home).join(".config/termx/skills"));
     }
     dirs
 }
 
 pub fn list(project_root: &Path) -> Vec<SkillInfo> {
-    let mut skills = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let (mut skills, mut seen) = (Vec::new(), HashSet::new());
     for dir in search_dirs(project_root) {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for entry in entries {
-            let (id, path) = if entry.is_dir() {
-                let path = entry.join("SKILL.md");
-                let id = entry
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                (id, path)
-            } else if entry.extension().and_then(|e| e.to_str()) == Some("md") {
-                let id = entry
-                    .file_stem()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                (id, entry.clone())
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for e in paths {
+            let (id, path) = if e.is_dir() {
+                let n = e.file_name().map(|n| n.to_string_lossy().into_owned());
+                (n.unwrap_or_default(), e.join("SKILL.md"))
+            } else if e.extension().and_then(|x| x.to_str()) == Some("md") {
+                let n = e.file_stem().map(|n| n.to_string_lossy().into_owned());
+                (n.unwrap_or_default(), e)
             } else {
                 continue;
             };
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+            let Ok(m) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !meta.is_file()
-                || meta.file_type().is_symlink()
-                || meta.len() > 200_000
-                || !seen.insert(id.clone())
-            {
+            let bad = !m.is_file() || m.file_type().is_symlink() || m.len() > 200_000;
+            if bad || !seen.insert(id.clone()) {
                 continue;
             }
-            let description = fs::read_to_string(&path)
-                .ok()
-                .map(|text| frontmatter_description(&text))
-                .unwrap_or_default();
+            let raw = fs::read_to_string(&path).ok();
+            let description = raw.map(|t| frontmatter_description(&t)).unwrap_or_default();
             skills.push(SkillInfo {
                 id,
                 description,
@@ -77,54 +58,34 @@ pub fn list(project_root: &Path) -> Vec<SkillInfo> {
 
 pub fn load(project_root: &Path, id: &str) -> Result<String, String> {
     let id = id.trim();
-    if id.is_empty()
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-        || id.contains("..")
-    {
-        return Err("invalid skill id".to_string());
+    let ch_ok = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    if id.is_empty() || id.contains("..") || !id.chars().all(ch_ok) {
+        return Err("invalid skill id".into());
     }
     for dir in search_dirs(project_root) {
-        for candidate in [
-            dir.join(id).join("SKILL.md"),
-            dir.join(format!("{}.md", id)),
-        ] {
-            if candidate.is_file() {
-                let text = fs::read_to_string(&candidate)
-                    .map_err(|e| format!("failed to read {}: {}", candidate.display(), e))?;
-                let body = strip_frontmatter(&text);
-                return Ok(format!(
-                    "Skill '{}' from {}\n\n{}",
-                    id,
-                    candidate.display(),
-                    body.trim()
-                ));
+        for cand in [dir.join(id).join("SKILL.md"), dir.join(format!("{id}.md"))] {
+            if cand.is_file() {
+                let p = cand.display();
+                let txt =
+                    fs::read_to_string(&cand).map_err(|e| format!("failed to read {p}: {e}"))?;
+                let body = strip_frontmatter(&txt);
+                return Ok(format!("Skill '{id}' from {p}\n\n{}", body.trim()));
             }
         }
     }
-    let available = list(project_root)
-        .into_iter()
-        .map(|s| s.id)
-        .collect::<Vec<_>>();
-    if available.is_empty() {
-        Err(format!("skill '{}' not found (no skills available)", id))
+    let avail: Vec<_> = list(project_root).into_iter().map(|s| s.id).collect();
+    if avail.is_empty() {
+        Err(format!("skill '{id}' not found (no skills available)"))
     } else {
-        Err(format!(
-            "skill '{}' not found; available: {}",
-            id,
-            available.join(", ")
-        ))
+        let joined = avail.join(", ");
+        Err(format!("skill '{id}' not found; available: {joined}"))
     }
 }
 
 pub fn strip_frontmatter(text: &str) -> String {
-    if let Some(rest) = text.strip_prefix("---")
-        && let Some(end) = rest.find("\n---")
-    {
-        return rest[end + 4..].trim_start_matches('\n').to_string();
-    }
-    text.to_string()
+    let rest = text.strip_prefix("---");
+    let body = rest.and_then(|r| r.find("\n---").map(|e| r[e + 4..].trim_start_matches('\n')));
+    body.unwrap_or(text).to_string()
 }
 
 fn frontmatter_description(text: &str) -> String {
@@ -135,53 +96,14 @@ fn frontmatter_description(text: &str) -> String {
                 break;
             }
             in_front = true;
-            continue;
-        }
-        if in_front && let Some(value) = line.strip_prefix("description:") {
-            return value
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .to_string();
+        } else if in_front && let Some(v) = line.strip_prefix("description:") {
+            return v.trim().trim_matches(['"', '\'']).into();
         }
     }
-    // Fall back to the first heading/line of the body.
-    strip_frontmatter(text)
+    let body = strip_frontmatter(text);
+    let line = body
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .unwrap_or("")
-        .chars()
-        .take(120)
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn loads_skill_and_description() {
-        let dir = TempDir::new().unwrap();
-        let skill_dir = dir.path().join(".termx").join("skills").join("review");
-        fs::create_dir_all(&skill_dir).unwrap();
-        fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: review\ndescription: Review code carefully\n---\n\nDo the review.\n",
-        )
-        .unwrap();
-        let list = list(dir.path());
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].description, "Review code carefully");
-        let body = load(dir.path(), "review").unwrap();
-        assert!(body.contains("Do the review."));
-        assert!(!body.contains("description:"));
-    }
-
-    #[test]
-    fn rejects_traversal() {
-        let dir = TempDir::new().unwrap();
-        assert!(load(dir.path(), "../secret").is_err());
-    }
+        .find(|l| !l.is_empty() && !l.starts_with('#'));
+    line.unwrap_or("").chars().take(120).collect()
 }

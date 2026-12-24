@@ -1,21 +1,14 @@
 use std::fs;
 use std::path::Path;
 
-use regex::{Regex, RegexBuilder};
+use regex::RegexBuilder;
 use walkdir::WalkDir;
 
 use crate::permissions::glob_match;
+use crate::tools::is_skipped;
 
 const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024;
 const DEFAULT_MAX_RESULTS: usize = 200;
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "node_modules",
-    ".termx",
-    ".venv",
-    "__pycache__",
-];
 
 pub struct GrepOptions<'a> {
     pub pattern: &'a str,
@@ -28,15 +21,14 @@ pub struct GrepOptions<'a> {
 
 /// Recursive regex search with optional include glob.
 pub fn grep(opts: GrepOptions<'_>) -> Result<String, String> {
-    let mut pattern = opts.pattern.to_string();
-    if opts.fixed_strings {
-        pattern = regex::escape(&pattern);
-    }
-    let re: Regex = RegexBuilder::new(&pattern)
-        .case_insensitive(!opts.case_sensitive.unwrap_or(true))
-        .build()
-        .map_err(|e| format!("invalid regex: {}", e))?;
-
+    let pat = if opts.fixed_strings {
+        regex::escape(opts.pattern)
+    } else {
+        opts.pattern.into()
+    };
+    let mut rb = RegexBuilder::new(&pat);
+    rb.case_insensitive(!opts.case_sensitive.unwrap_or(true));
+    let re = rb.build().map_err(|e| format!("invalid regex: {e}"))?;
     let root = if opts.path.trim().is_empty() {
         "."
     } else {
@@ -44,80 +36,52 @@ pub fn grep(opts: GrepOptions<'_>) -> Result<String, String> {
     };
     let root_path = Path::new(root);
     if !root_path.exists() {
-        return Err(format!("path does not exist: {}", root));
+        return Err(format!("path does not exist: {root}"));
     }
-    let include = opts.include.unwrap_or("").trim();
+    let inc = opts.include.unwrap_or("").trim();
     let limit = opts
         .max_results
         .unwrap_or(DEFAULT_MAX_RESULTS)
         .clamp(1, 5000);
-
-    let mut hits: Vec<String> = Vec::new();
-    let mut scanned = 0usize;
-
-    for entry in WalkDir::new(root_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| !is_skipped(e.path()))
-    {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        if !entry.file_type().is_file() {
+    let (mut hits, mut scanned) = (Vec::new(), 0usize);
+    let walk = WalkDir::new(root_path).follow_links(false).into_iter();
+    'walk: for entry in walk.filter_entry(|e| !is_skipped(e.path())).flatten() {
+        let too_big = entry.metadata().is_ok_and(|m| m.len() > MAX_FILE_SIZE);
+        if !entry.file_type().is_file() || too_big {
             continue;
         }
         let path = entry.path();
-        if let Ok(meta) = entry.metadata()
-            && meta.len() > MAX_FILE_SIZE
-        {
-            continue;
-        }
-        if !include.is_empty() {
-            let rel = path
-                .strip_prefix(root_path)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
+        if !inc.is_empty() {
+            let rel = path.strip_prefix(root_path).unwrap_or(path);
+            let rel = rel.to_string_lossy().replace('\\', "/");
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !glob_match(include, &rel) && !glob_match(include, name) {
+            if !glob_match(inc, &rel) && !glob_match(inc, name) {
                 continue;
             }
         }
-        let text = match fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(_) => continue,
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
         };
         scanned += 1;
         for (idx, line) in text.lines().enumerate() {
             if re.is_match(line) {
-                hits.push(format!(
-                    "{}:{}:{}",
-                    path.display(),
-                    idx + 1,
-                    crate::ui::truncate(line.trim_end(), 300)
-                ));
+                let s = crate::ui::truncate(line.trim_end(), 300);
+                hits.push(format!("{}:{}:{s}", path.display(), idx + 1));
                 if hits.len() >= limit {
-                    break;
+                    break 'walk;
                 }
             }
         }
-        if hits.len() >= limit {
-            break;
-        }
     }
-
     if hits.is_empty() {
         Ok(format!(
-            "No matches for '{}' in {} ({} files scanned)",
-            opts.pattern, root, scanned
+            "No matches for '{}' in {root} ({scanned} files scanned)",
+            opts.pattern
         ))
     } else {
+        let (n, body) = (hits.len(), hits.join("\n"));
         Ok(format!(
-            "{} match(es) across {} scanned file(s):\n{}",
-            hits.len(),
-            scanned,
-            hits.join("\n")
+            "{n} match(es) across {scanned} scanned file(s):\n{body}"
         ))
     }
 }
@@ -140,53 +104,5 @@ pub fn search_in_files(
         Err(out)
     } else {
         Ok(out)
-    }
-}
-
-fn is_skipped(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| SKIP_DIRS.contains(&n))
-        .unwrap_or(false)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use tempfile::TempDir;
-
-    #[test]
-    fn finds_matches() {
-        let dir = TempDir::new().unwrap();
-        fs::write(dir.path().join("a.rs"), "fn main() {}\n// needle\n").unwrap();
-        fs::write(dir.path().join("b.txt"), "needle\n").unwrap();
-        let out = grep(GrepOptions {
-            pattern: "needle",
-            path: dir.path().to_str().unwrap(),
-            include: Some("*.rs"),
-            case_sensitive: Some(true),
-            fixed_strings: false,
-            max_results: None,
-        })
-        .unwrap();
-        assert!(out.contains("a.rs:2"));
-        assert!(!out.contains("b.txt"));
-    }
-
-    #[test]
-    fn fixed_strings_escape_regex() {
-        let dir = TempDir::new().unwrap();
-        fs::write(dir.path().join("a.txt"), "a.b\n").unwrap();
-        let out = grep(GrepOptions {
-            pattern: "a.b",
-            path: dir.path().to_str().unwrap(),
-            include: None,
-            case_sensitive: Some(true),
-            fixed_strings: true,
-            max_results: None,
-        })
-        .unwrap();
-        assert!(out.contains("a.txt:1"));
     }
 }

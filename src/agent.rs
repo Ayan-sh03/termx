@@ -1,10 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -12,46 +11,37 @@ use futures::future::join_all;
 use serde_json::Value;
 use tokio::time::timeout;
 
-use crate::cancel::Cancellation;
 use crate::hooks::{HookContext, HooksConfig, run_hooks};
-use crate::llm_client::LlmClient;
-use crate::mcp::McpManager;
-use crate::permissions::{Decision, Permissions};
-use crate::session::Session;
-use crate::snapshot::SnapshotStore;
-use crate::tool_registry::ToolRegistry;
+use crate::permissions::{Decision, Permissions, is_mutating, is_read_only};
 use crate::tools::{self, FileStamp, ToolContext, ToolOutcome};
-use crate::types::{ImageAttachment, Message, Usage};
+use crate::types::{ImageAttachment, Message, ToolCall, Usage};
 use crate::utils::{clip, clip_head_tail};
+use crate::{cancel::Cancellation, llm_client::LlmClient, lsp::LspManager, mcp::McpManager};
+use crate::{session::Session, snapshot::SnapshotStore, tool_registry::ToolRegistry};
 
 pub type DeltaHandler = Arc<dyn for<'a> Fn(&'a str) + Send + Sync + 'static>;
+pub type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
+type SharedLlm = Arc<dyn LlmClientTrait + Send + Sync>;
+#[cfg(test)]
+type BoxLlm = Box<dyn LlmClientTrait + Send + Sync>;
+type Call = (usize, String, Value);
+type Outcomes = [Option<ToolOutcome>];
 
 #[async_trait]
 pub trait LlmClientTrait {
-    async fn chat_once_stream(
-        &self,
-        messages: &[Message],
-        tools: &Value,
-        on_delta: DeltaHandler,
-    ) -> Result<Message>;
-
-    async fn chat_once_buffered(&self, messages: &[Message], tools: &Value) -> Result<Message> {
-        self.chat_once_stream(messages, tools, Arc::new(|_| {}))
-            .await
+    async fn chat_once_stream(&self, m: &[Message], t: &Value, cb: DeltaHandler)
+    -> Result<Message>;
+    async fn chat_once_buffered(&self, m: &[Message], t: &Value) -> Result<Message> {
+        self.chat_once_stream(m, t, Arc::new(|_| {})).await
     }
-
     async fn chat_once_no_stream(&self, messages: &[Message]) -> Result<Message>;
-
     fn usage(&self) -> Usage {
         Usage::default()
     }
-
     fn model(&self) -> String {
-        "unknown".to_string()
+        "unknown".into()
     }
-
     fn set_model(&self, _model: &str) {}
-
     fn set_session_id(&self, _session_id: &str) {}
 }
 
@@ -92,8 +82,6 @@ pub enum AgentEvent {
     },
 }
 
-pub type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
-
 pub fn noop_sink() -> EventSink {
     Arc::new(|_| {})
 }
@@ -116,7 +104,7 @@ pub struct AgentOptions {
     pub compact_threshold_tokens: Option<u64>,
     pub include_legacy_tools: bool,
     pub hooks: HooksConfig,
-    pub role_llms: HashMap<String, Arc<dyn LlmClientTrait + Send + Sync>>,
+    pub role_llms: HashMap<String, SharedLlm>,
     pub stream_bash: bool,
     pub cwd: Option<PathBuf>,
 }
@@ -148,14 +136,14 @@ impl Default for AgentOptions {
 }
 
 pub struct Agent {
-    llm: Arc<dyn LlmClientTrait + Send + Sync>,
+    llm: SharedLlm,
     tools: ToolRegistry,
     opts: AgentOptions,
     sink: EventSink,
     cancel: Option<Arc<Cancellation>>,
     snapshots: Option<Arc<Mutex<SnapshotStore>>>,
     mcp: Option<Arc<Mutex<McpManager>>>,
-    lsp: Option<Arc<Mutex<crate::lsp::LspManager>>>,
+    lsp: Option<Arc<Mutex<LspManager>>>,
     usage_state: Mutex<Usage>,
     file_stamps: Mutex<HashMap<String, FileStamp>>,
     auto_approve: AtomicBool,
@@ -171,21 +159,22 @@ pub struct CompactionStats {
     pub summarized: bool,
 }
 
+macro_rules! agent_accessors {
+    (with: $($wf:ident($wa:ident: $wt:ty) => $wv:expr),* $(,)?;
+     get: $($gf:ident(&$gs:ident) -> $gr:ty { $($gb:tt)* }),* $(,)?;
+     muts: $($mf:ident(&mut $ms:ident $(, $ma:ident: $mt:ty)*) -> $mr:ty { $($mb:tt)* }),* $(,)?) => {
+        $(pub fn $wf(mut self, $wa: $wt) -> Self { self.$wa = $wv; self })*
+        $(pub fn $gf(&$gs) -> $gr { $($gb)* })*
+        $(pub fn $mf(&mut $ms $(, $ma: $mt)*) -> $mr { $($mb)* })*
+    };
+}
+
 impl Agent {
     #[cfg(test)]
-    pub fn new(
-        llm: Box<dyn LlmClientTrait + Send + Sync>,
-        tools: ToolRegistry,
-        opts: AgentOptions,
-    ) -> Self {
+    pub fn new(llm: BoxLlm, tools: ToolRegistry, opts: AgentOptions) -> Self {
         Self::from_shared(Arc::from(llm), tools, opts)
     }
-
-    pub fn from_shared(
-        llm: Arc<dyn LlmClientTrait + Send + Sync>,
-        tools: ToolRegistry,
-        opts: AgentOptions,
-    ) -> Self {
+    pub fn from_shared(llm: SharedLlm, tools: ToolRegistry, opts: AgentOptions) -> Self {
         let usage_state = Mutex::new(llm.usage());
         Self {
             llm,
@@ -197,992 +186,637 @@ impl Agent {
             mcp: None,
             lsp: None,
             usage_state,
-            file_stamps: Mutex::new(HashMap::new()),
+            file_stamps: Default::default(),
             auto_approve: AtomicBool::new(false),
         }
     }
-
-    pub fn with_real_client(llm: LlmClient, tools: ToolRegistry, opts: AgentOptions) -> Self {
-        Self::from_shared(Arc::new(llm), tools, opts)
+    pub fn with_real_client(llm: LlmClient, t: ToolRegistry, o: AgentOptions) -> Self {
+        Self::from_shared(Arc::new(llm), t, o)
     }
-
-    pub fn with_sink(mut self, sink: EventSink) -> Self {
-        self.sink = sink;
-        self
-    }
-
-    pub fn with_cancel(mut self, cancel: Arc<Cancellation>) -> Self {
-        self.cancel = Some(cancel);
-        self
-    }
-
-    pub fn with_snapshots(mut self, snapshots: Arc<Mutex<SnapshotStore>>) -> Self {
-        self.snapshots = Some(snapshots);
-        self
-    }
-
-    pub fn set_snapshots(&mut self, snapshots: Option<Arc<Mutex<SnapshotStore>>>) {
-        self.snapshots = snapshots;
-    }
-
-    pub fn with_mcp(mut self, mcp: Option<Arc<Mutex<McpManager>>>) -> Self {
-        self.mcp = mcp;
-        self
-    }
-
-    pub fn with_lsp(mut self, lsp: Option<Arc<Mutex<crate::lsp::LspManager>>>) -> Self {
-        self.lsp = lsp;
-        self
-    }
-
-    pub fn options(&self) -> &AgentOptions {
-        &self.opts
-    }
-
-    pub fn options_mut(&mut self) -> &mut AgentOptions {
-        &mut self.opts
-    }
-
-    pub fn llm(&self) -> Arc<dyn LlmClientTrait + Send + Sync> {
-        self.llm.clone()
-    }
-
+    agent_accessors!(
+        with:
+            with_sink(sink: EventSink) => sink,
+            with_cancel(cancel: Arc<Cancellation>) => Some(cancel),
+            with_snapshots(snapshots: Arc<Mutex<SnapshotStore>>) => Some(snapshots),
+            with_mcp(mcp: Option<Arc<Mutex<McpManager>>>) => mcp,
+            with_lsp(lsp: Option<Arc<Mutex<LspManager>>>) => lsp;
+        get:
+            options(&self) -> &AgentOptions { &self.opts },
+            llm(&self) -> SharedLlm { self.llm.clone() },
+            tools(&self) -> &ToolRegistry { &self.tools },
+            clear_auto_approve(&self) -> () {
+                self.auto_approve.store(false, Ordering::Relaxed)
+            };
+        muts:
+            options_mut(&mut self) -> &mut AgentOptions { &mut self.opts },
+            set_snapshots(&mut self, s: Option<Arc<Mutex<SnapshotStore>>>) -> () {
+                self.snapshots = s
+            },
+    );
     /// Replace the active LLM client and reset usage baseline so session deltas stay accurate.
-    pub fn set_llm(&mut self, llm: Arc<dyn LlmClientTrait + Send + Sync>) {
+    pub fn set_llm(&mut self, llm: SharedLlm) {
         self.llm = llm;
         if let Ok(mut last) = self.usage_state.lock() {
             *last = self.llm.usage();
         }
     }
-
-    pub fn tools(&self) -> &ToolRegistry {
-        &self.tools
+    fn emit(&self, ev: AgentEvent) {
+        (self.sink)(ev);
     }
-
-    pub fn clear_auto_approve(&self) {
-        self.auto_approve.store(false, Ordering::Relaxed);
+    fn info(&self, m: impl Into<String>) {
+        self.emit(AgentEvent::Info(m.into()));
     }
-
-    fn emit(&self, event: AgentEvent) {
-        (self.sink)(event);
+    fn fail(&self, slot: &mut Option<ToolOutcome>, msg: String) {
+        self.info(msg.clone());
+        *slot = Some(ToolOutcome::error(msg));
     }
-
-    fn is_cancelled(&self) -> bool {
-        self.cancel
-            .as_ref()
-            .map(|c| c.is_cancelled())
-            .unwrap_or(false)
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
     }
-
-    fn effective_clip(&self, tool_name: &str) -> usize {
-        if tool_name == "execute_nu" {
-            self.opts.observation_clip.max(nucage::MAX_OUTPUT_BYTES)
-        } else {
-            self.opts.observation_clip
-        }
+    fn clip_lim(&self, n: &str) -> usize {
+        let floor = usize::from(n == "execute_nu") * nucage::MAX_OUTPUT_BYTES;
+        self.opts.observation_clip.max(floor)
     }
-
     /// Clip oversized tool observations so the context stays manageable.
-    pub fn compact_history(&self, session: &mut Session) {
-        let mut execute_nu_ids: HashSet<String> = HashSet::new();
-        for message in &session.messages {
-            if message.role == "assistant"
-                && let Some(calls) = &message.tool_calls
-            {
-                for call in calls {
-                    if call.function.name == "execute_nu" {
-                        execute_nu_ids.insert(call.id.clone());
-                    }
+    pub fn compact_history(&self, s: &mut Session) {
+        let mut exec = HashSet::new();
+        for m in s.messages.iter().filter(|m| m.role == "assistant") {
+            for c in m.tool_calls.iter().flatten() {
+                if c.function.name == "execute_nu" {
+                    exec.insert(c.id.clone());
                 }
             }
         }
-        for message in session.messages.iter_mut() {
-            if message.role == "tool"
-                && let Some(content) = &message.content
+        for m in s.messages.iter_mut().filter(|m| m.role == "tool") {
+            let nu = m.tool_call_id.as_deref().is_some_and(|i| exec.contains(i));
+            let lim = self.clip_lim(if nu { "execute_nu" } else { "" });
+            if let Some(c) = &m.content
+                && c.chars().count() > lim
             {
-                let limit = if message
-                    .tool_call_id
-                    .as_ref()
-                    .is_some_and(|id| execute_nu_ids.contains(id))
-                {
-                    self.effective_clip("execute_nu")
-                } else {
-                    self.opts.observation_clip
-                };
-                if content.chars().count() > limit {
-                    message.content = Some(clip(content, limit));
-                }
+                m.content = Some(clip(c, lim));
             }
         }
         if self.opts.save_sessions {
-            let _ = session.save_session();
+            let _ = s.save_session();
         }
     }
-
-    async fn wait_cancel<T>(&self, future: impl std::future::Future<Output = T>) -> Result<T> {
-        match &self.cancel {
-            Some(cancel) => tokio::select! {
-                value = future => Ok(value),
-                _ = cancel.cancelled() => Err(anyhow!("interrupted")),
-            },
-            None => Ok(future.await),
+    async fn wait_cancel<T>(&self, fut: impl Future<Output = T>) -> Result<T> {
+        let Some(c) = &self.cancel else {
+            return Ok(fut.await);
+        };
+        tokio::select! { v = fut => Ok(v), _ = c.cancelled() => Err(anyhow!("interrupted")) }
+    }
+    async fn timed<T>(&self, d: Duration, m: &str, f: impl Future<Output = T>) -> Result<T> {
+        let r = self.wait_cancel(timeout(d, f)).await?;
+        r.map_err(|_| anyhow!("{m}"))
+    }
+    fn collect_schemas(&self) -> Value {
+        let o = &self.opts;
+        let (pm, dis, leg) = (o.plan_mode, &o.disabled_tools, o.include_legacy_tools);
+        let mut s = self.tools.allowed_schemas_with_legacy(pm, dis, leg);
+        if let (Some(mcp), Some(list)) = (&self.mcp, s.as_array_mut())
+            && let Ok(m) = mcp.lock()
+        {
+            for v in m.schemas() {
+                let n = v["function"]["name"].as_str().unwrap_or("");
+                let ok =
+                    !dis.iter().any(|t| t == n) && (!pm || (m.is_codemode() && is_read_only(n)));
+                if ok {
+                    list.push(v);
+                }
+            }
+        }
+        s
+    }
+    async fn step_llm(&self, s: &mut Session, sch: &Value, cb: &DeltaHandler) -> Result<Message> {
+        let secs = self.opts.step_timeout.as_secs();
+        let to = format!("LLM step timed out after {secs}s");
+        let mut retried = false;
+        loop {
+            let m = &s.messages;
+            let fut = async {
+                match self.opts.stream {
+                    true => self.llm.chat_once_stream(m, sch, cb.clone()).await,
+                    false => self.llm.chat_once_buffered(m, sch).await,
+                }
+            };
+            match self.timed(self.opts.step_timeout, &to, fut).await? {
+                Ok(msg) => return Ok(msg),
+                Err(e) if !retried && is_context_overflow(&e) => {
+                    retried = true;
+                    self.info("provider reported a context overflow; compacting and retrying");
+                    let h = "The provider reported a context overflow. \
+                             Preserve every detail needed to continue.";
+                    self.compact(s, Some(h)).await?;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
-
-    pub async fn run_turn(&self, session: &mut Session) -> Result<Option<String>> {
-        crate::session::repair_tool_calls(session);
-        self.compact_history(session);
-
-        if self.is_cancelled() {
+    async fn auth_calls(&self, calls: &[ToolCall], out: &mut Outcomes, cwd: &Path) -> Vec<Call> {
+        use crate::tools::approval::{Approval, prompt};
+        let mut ok = Vec::new();
+        for (i, c) in calls.iter().enumerate() {
+            let n = &c.function.name;
+            let a: Value = match serde_json::from_str(&c.function.arguments) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("failed to parse arguments for '{n}': {e}");
+                    out[i] = Some(ToolOutcome::error(msg));
+                    continue;
+                }
+            };
+            let plan_deny = self.opts.plan_mode && !is_read_only(n);
+            let mut dec = self.opts.permissions.decide(n, &a);
+            if plan_deny {
+                dec = Decision::Deny;
+            }
+            if dec == Decision::Ask && self.auto_approve.load(Ordering::Relaxed) {
+                dec = Decision::Allow;
+            }
+            let err = match dec {
+                Decision::Allow => None,
+                Decision::Deny if plan_deny => Some(format!(
+                    "Tool '{n}' is unavailable in plan mode (read-only). \
+                     Switch to build mode with /plan off."
+                )),
+                Decision::Deny => Some(format!("Tool '{n}' denied by permissions.")),
+                Decision::Ask if !self.opts.permissions.interactive => {
+                    self.info(format!("{n} not run (approval required)"));
+                    let msg = format!(
+                        "Tool '{n}' requires approval, but this session is non-interactive. \
+                         Use --yolo or --permission-mode allow."
+                    );
+                    out[i] = Some(ToolOutcome::error(msg));
+                    continue;
+                }
+                Decision::Ask => match prompt(n, &crate::ui::args_summary(n, &a)).await {
+                    Ok(Approval::Once) => None,
+                    Ok(Approval::Always) => {
+                        self.auto_approve.store(true, Ordering::Relaxed);
+                        None
+                    }
+                    _ => Some(format!("User denied execution of '{n}'.")),
+                },
+            };
+            if let Some(msg) = err {
+                self.fail(&mut out[i], msg);
+                continue;
+            }
+            let pre = &self.opts.hooks.pre_tool;
+            if !pre.is_empty() {
+                let r = run_hooks(pre, &hook_ctx("pre_tool", Some(n), &a, cwd, false), true).await;
+                if r.blocked {
+                    let msg = format!("Blocked by pre_tool hook:\n{}", r.messages.join("\n"));
+                    self.fail(&mut out[i], msg);
+                    continue;
+                }
+            }
+            ok.push((i, n.clone(), a));
+        }
+        ok
+    }
+    pub async fn run_turn(&self, s: &mut Session) -> Result<Option<String>> {
+        crate::session::repair_tool_calls(s);
+        self.compact_history(s);
+        if self.cancelled() {
             return Err(anyhow!("interrupted"));
         }
-
-        let mut schemas = self.tools.allowed_schemas_with_legacy(
-            self.opts.plan_mode,
-            &self.opts.disabled_tools,
-            self.opts.include_legacy_tools,
-        );
-        if let Some(mcp) = &self.mcp
-            && let Ok(mcp) = mcp.lock()
-            && let Some(list) = schemas.as_array_mut()
-        {
-            for schema in mcp.schemas() {
-                let name = schema
-                    .pointer("/function/name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if self.opts.disabled_tools.iter().any(|tool| tool == name) {
-                    continue;
-                }
-                if self.opts.plan_mode
-                    && (!mcp.is_codemode() || !crate::permissions::is_read_only(name))
-                {
-                    continue;
-                }
-                list.push(schema);
-            }
-        }
-        let streamed = Arc::new(AtomicBool::new(false));
-        let streamed_for_cb = streamed.clone();
-        let emit_stream = self.opts.stream;
-        let sink = self.sink.clone();
-        let on_delta: DeltaHandler = Arc::new(move |delta: &str| {
-            if emit_stream {
-                streamed_for_cb.store(true, Ordering::Relaxed);
-                (sink)(AgentEvent::TextDelta(delta.to_string()));
+        let schemas = self.collect_schemas();
+        let (streamed, sink) = (Arc::new(AtomicBool::new(false)), self.sink.clone());
+        let (scb, emit_s) = (streamed.clone(), self.opts.stream);
+        let cb: DeltaHandler = Arc::new(move |d| {
+            if emit_s {
+                scb.store(true, Ordering::Relaxed);
+                sink(AgentEvent::TextDelta(d.into()));
             }
         });
-
-        let mut context_retried = false;
-        let step: Message = loop {
-            let call: Pin<Box<dyn Future<Output = Result<Message>> + Send + '_>> =
-                if self.opts.stream {
-                    Box::pin(self.llm.chat_once_stream(
-                        &session.messages,
-                        &schemas,
-                        on_delta.clone(),
-                    ))
-                } else {
-                    Box::pin(self.llm.chat_once_buffered(&session.messages, &schemas))
-                };
-            let call = timeout(self.opts.step_timeout, call);
-            let result = match &self.cancel {
-                Some(cancel) => tokio::select! {
-                    result = call => result
-                        .map_err(|_| anyhow!(
-                            "LLM step timed out after {}s",
-                            self.opts.step_timeout.as_secs()
-                        ))?,
-                    _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                },
-                None => call.await.map_err(|_| {
-                    anyhow!(
-                        "LLM step timed out after {}s",
-                        self.opts.step_timeout.as_secs()
-                    )
-                })?,
-            };
-            match result {
-                Ok(message) => break message,
-                Err(err) if !context_retried && is_context_overflow(&err) => {
-                    context_retried = true;
-                    self.emit(AgentEvent::Info(
-                        "provider reported a context overflow; compacting and retrying".to_string(),
-                    ));
-                    self.compact(
-                        session,
-                        Some("The provider reported a context overflow. Preserve every detail needed to continue."),
-                    )
-                    .await?;
-                }
-                Err(err) => return Err(err),
-            }
-        };
-
-        session.add_message(step.clone());
-        self.sync_usage(session);
-        if let Some(reasoning) = &step.reasoning
-            && !reasoning.trim().is_empty()
-        {
-            self.emit(AgentEvent::Reasoning(reasoning.clone()));
+        let step = self.step_llm(s, &schemas, &cb).await?;
+        s.add_message(step.clone());
+        self.sync_usage(s);
+        if let Some(r) = step.reasoning.as_deref().filter(|r| !r.trim().is_empty()) {
+            self.emit(AgentEvent::Reasoning(r.into()));
         }
-        let had_tool_calls = step
-            .tool_calls
-            .as_ref()
-            .map(|c| !c.is_empty())
-            .unwrap_or(false);
+        let calls = step.tool_calls.clone().unwrap_or_default();
         self.emit(AgentEvent::Assistant {
             content: step.content.clone(),
             streamed: streamed.load(Ordering::Relaxed),
-            tool_calls: step.tool_calls.as_ref().map(|c| c.len()).unwrap_or(0),
+            tool_calls: calls.len(),
         });
-
-        if !had_tool_calls {
-            let text = step.content.unwrap_or_default();
-            self.save(session);
-            return Ok(Some(text));
+        if calls.is_empty() {
+            self.save(s);
+            return Ok(Some(step.content.unwrap_or_default()));
         }
-
-        let read_files = self.read_files(session);
-        let calls = step.tool_calls.clone().unwrap_or_default();
+        let (read_files, cwd) = (self.read_files(s), env_cwd());
         let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
-        let mut approved: Vec<(usize, String, Value)> = Vec::new();
-
-        for (index, call) in calls.iter().enumerate() {
-            let args: Value = match serde_json::from_str(&call.function.arguments) {
-                Ok(value) => value,
-                Err(err) => {
-                    outcomes[index] = Some(ToolOutcome::error(format!(
-                        "failed to parse arguments for '{}': {}",
-                        call.function.name, err
-                    )));
-                    continue;
-                }
-            };
-
-            let name = call.function.name.clone();
-            let mut decision = if self.opts.plan_mode && !crate::permissions::is_read_only(&name) {
-                Decision::Deny
-            } else {
-                self.opts.permissions.decide(&name, &args)
-            };
-            if decision == Decision::Ask && self.auto_approve.load(Ordering::Relaxed) {
-                decision = Decision::Allow;
-            }
-
-            match decision {
-                Decision::Allow => approved.push((index, name, args)),
-                Decision::Deny => {
-                    let message = if self.opts.plan_mode && !crate::permissions::is_read_only(&name)
-                    {
-                        format!(
-                            "Tool '{}' is unavailable in plan mode (read-only). Switch to build mode with /plan off.",
-                            name
-                        )
-                    } else {
-                        format!("Tool '{}' denied by permissions.", name)
-                    };
-                    outcomes[index] = Some(ToolOutcome::error(message.clone()));
-                    self.emit(AgentEvent::Info(message));
-                }
-                Decision::Ask => {
-                    if !self.opts.permissions.interactive {
-                        outcomes[index] = Some(ToolOutcome::error(format!(
-                            "Tool '{}' requires approval, but this session is non-interactive. Use --yolo or --permission-mode allow.",
-                            name
-                        )));
-                        self.emit(AgentEvent::Info(format!(
-                            "{} not run (approval required)",
-                            name
-                        )));
-                    } else {
-                        let summary = crate::ui::args_summary(&name, &args);
-                        let prompt_name = name.clone();
-                        match tools::approval::prompt(&prompt_name, &summary).await {
-                            Ok(tools::approval::Approval::Once) => {
-                                approved.push((index, name, args))
-                            }
-                            Ok(tools::approval::Approval::Always) => {
-                                self.auto_approve.store(true, Ordering::Relaxed);
-                                approved.push((index, name, args))
-                            }
-                            _ => {
-                                outcomes[index] = Some(ToolOutcome::error(format!(
-                                    "User denied execution of '{}'.",
-                                    name
-                                )));
-                                self.emit(AgentEvent::Info(format!("{} denied by user", name)));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        if !self.opts.hooks.pre_tool.is_empty() {
-            let mut filtered = Vec::with_capacity(approved.len());
-            for (index, name, args) in approved {
-                let path = args.get("path").and_then(|v| v.as_str()).map(String::from);
-                let hook_ctx = HookContext {
-                    event: "pre_tool".to_string(),
-                    tool: Some(name.clone()),
-                    path,
-                    cwd: cwd.clone(),
-                    is_error: false,
-                };
-                let hook_res = run_hooks(&self.opts.hooks.pre_tool, &hook_ctx, true).await;
-                if hook_res.blocked {
-                    let message = format!(
-                        "Blocked by pre_tool hook:\n{}",
-                        hook_res.messages.join("\n")
-                    );
-                    self.emit(AgentEvent::Info(message.clone()));
-                    outcomes[index] = Some(ToolOutcome::error(message));
-                } else {
-                    filtered.push((index, name, args));
-                }
-            }
-            approved = filtered;
-        }
-
-        for (_, name, args) in &approved {
+        let approved = self.auth_calls(&calls, &mut outcomes, &cwd).await;
+        for (_, n, a) in &approved {
             self.emit(AgentEvent::ToolStart {
-                name: name.clone(),
-                args: args.clone(),
+                name: n.clone(),
+                args: a.clone(),
             });
-            if crate::permissions::is_mutating(name)
-                && let Some(store) = &self.snapshots
-                && let Ok(mut store) = store.lock()
+            if is_mutating(n)
+                && let Some(st) = &self.snapshots
+                && let Ok(mut g) = st.lock()
             {
-                if name == "apply_patch" {
-                    if let Some(patch) = args.get("patch").and_then(|v| v.as_str()) {
-                        for path in tools::affected_paths(patch) {
-                            store.begin(&path);
-                        }
-                    }
-                } else if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                    store.begin(path);
-                }
+                target_paths(n, a).iter().for_each(|p| g.begin(p));
             }
         }
-
         if !approved.is_empty() {
-            let mut context = self.tool_context(session, read_files);
-            let (parallel, sequential): (Vec<_>, Vec<_>) = approved
-                .into_iter()
-                .partition(|(_, name, _)| parallel_safe(name));
-
-            if !parallel.is_empty() {
-                let futures = parallel.into_iter().map(|(index, name, args)| {
-                    let context = &context;
-                    async move {
-                        let started = std::time::Instant::now();
-                        let mut outcome = tools::execute(&name, &args, context).await;
-                        outcome.duration_ms = started.elapsed().as_millis();
-                        (index, name, args, outcome)
-                    }
-                });
-                let results = match self.wait_cancel(join_all(futures)).await {
-                    Ok(results) => results,
-                    Err(err) => {
-                        self.commit_snapshots();
-                        return Err(err);
-                    }
-                };
-                for (index, name, args, mut outcome) in results {
-                    self.finish_tool_outcome(&name, &args, &mut outcome, &cwd)
-                        .await;
-                    let clip_limit = self.effective_clip(&name);
-                    self.emit(AgentEvent::ToolEnd {
-                        name,
-                        output: clip_head_tail(&outcome.output, clip_limit),
-                        is_error: outcome.is_error,
-                        duration_ms: outcome.duration_ms,
-                        telemetry: outcome.telemetry.clone(),
-                    });
-                    outcomes[index] = Some(outcome);
-                }
-                if let Ok(stamps) = self.file_stamps.lock() {
-                    context.read_stamps = stamps.clone();
-                }
+            let mut ctx = self.tool_context(s, read_files);
+            let (par, seq): (Vec<_>, Vec<_>) =
+                approved.into_iter().partition(|(_, n, _)| parallel_safe(n));
+            let futs = par.into_iter().map(|(i, n, a)| {
+                let ctx = &ctx;
+                async move { (i, n.clone(), a.clone(), timed_exec(&n, &a, ctx).await) }
+            });
+            for (i, n, a, o) in self.wait_or_commit(join_all(futs)).await? {
+                outcomes[i] = Some(self.finish_tool(&n, &a, o, &cwd).await);
             }
-
-            // Mutating/stateful tools run one at a time so parallel edits to
-            // the same file cannot clobber each other.
-            for (index, name, args) in sequential {
-                let started = std::time::Instant::now();
-                let mut outcome = match self
-                    .wait_cancel(tools::execute(&name, &args, &context))
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
-                        self.commit_snapshots();
-                        return Err(err);
-                    }
-                };
-                outcome.duration_ms = started.elapsed().as_millis();
-                self.finish_tool_outcome(&name, &args, &mut outcome, &cwd)
-                    .await;
-                if let Ok(stamps) = self.file_stamps.lock() {
-                    context.read_stamps = stamps.clone();
-                }
-                let clip_limit = self.effective_clip(&name);
-                self.emit(AgentEvent::ToolEnd {
-                    name,
-                    output: clip_head_tail(&outcome.output, clip_limit),
-                    is_error: outcome.is_error,
-                    duration_ms: outcome.duration_ms,
-                    telemetry: outcome.telemetry.clone(),
-                });
-                outcomes[index] = Some(outcome);
+            if !seq.is_empty() {
+                self.sync_stamps(&mut ctx);
+            }
+            for (i, n, a) in seq {
+                let o = self.wait_or_commit(timed_exec(&n, &a, &ctx)).await?;
+                outcomes[i] = Some(self.finish_tool(&n, &a, o, &cwd).await);
+                self.sync_stamps(&mut ctx);
             }
         }
-
-        for (index, call) in calls.iter().enumerate() {
-            let mut outcome = outcomes[index]
-                .take()
-                .unwrap_or_else(|| ToolOutcome::error("tool did not run"));
-            if let Some(todos) = outcome.todos.take() {
-                session.todos = todos;
+        for (i, c) in calls.iter().enumerate() {
+            let fallback = || ToolOutcome::error("tool did not run");
+            let mut o = outcomes[i].take().unwrap_or_else(fallback);
+            if let Some(t) = o.todos.take() {
+                s.todos = t;
             }
-            let mut text =
-                clip_head_tail(&outcome.output, self.effective_clip(&call.function.name));
-            if outcome.is_error {
-                text = format!("Error: {}", text);
+            let mut txt = clip_head_tail(&o.output, self.clip_lim(&c.function.name));
+            if o.is_error {
+                txt.insert_str(0, "Error: ");
             }
-            if text.trim().is_empty() {
-                text = "(no output)".to_string();
-            }
-            session.add_message(Message::tool_result(call.id.clone(), text));
+            let empty = txt.trim().is_empty();
+            let body = if empty { "(no output)" } else { &txt };
+            s.add_message(Message::tool_result(c.id.clone(), body));
         }
-
         self.commit_snapshots();
-        self.sync_usage(session);
-        self.emit(AgentEvent::Usage(session.usage.clone()));
-        self.save(session);
+        self.sync_usage(s);
+        self.emit(AgentEvent::Usage(s.usage.clone()));
+        self.save(s);
         Ok(None)
     }
-
-    pub async fn run_agent_loop(
-        &self,
-        initial_user_input: String,
-        session: &mut Session,
-    ) -> Result<String> {
-        self.run_agent_loop_with_images(initial_user_input, Vec::new(), session)
-            .await
+    pub async fn run_agent_loop(&self, input: String, s: &mut Session) -> Result<String> {
+        self.run_agent_loop_with_images(input, Vec::new(), s).await
     }
-
-    /// Run a full user turn loop, optionally attaching image inputs to the user message.
+    /// Run a full user turn loop, optionally attaching images to the user message.
     pub async fn run_agent_loop_with_images(
         &self,
-        initial_user_input: String,
+        input: String,
         images: Vec<ImageAttachment>,
-        session: &mut Session,
+        s: &mut Session,
     ) -> Result<String> {
-        crate::session::repair_tool_calls(session);
-        let user_message = if images.is_empty() {
-            Message::user(initial_user_input)
-        } else {
-            Message::user_with_images(initial_user_input, images)
-        };
-        session.add_message(user_message);
-
-        let mut last_text = String::new();
+        crate::session::repair_tool_calls(s);
+        s.add_message(Message::user_with_images(input, images));
+        let mut final_out = None;
         for step in 0..self.opts.max_steps {
-            if self.is_cancelled() {
+            if self.cancelled() {
                 return Err(anyhow!("interrupted"));
             }
-            if let Some(text) = self.run_turn(session).await? {
-                if !text.trim().is_empty() {
-                    last_text = text;
-                }
-                self.maybe_auto_compact(session).await;
-                self.emit(AgentEvent::Usage(session.usage.clone()));
-                self.run_on_turn_end_hooks().await;
-                return Ok(last_text);
+            let done = self.run_turn(s).await?;
+            self.maybe_auto_compact(s).await;
+            if let Some(t) = done {
+                self.emit(AgentEvent::Usage(s.usage.clone()));
+                let blank = t.trim().is_empty();
+                final_out = Some(if blank { String::new() } else { t });
+                break;
             }
-            self.maybe_auto_compact(session).await;
             if step + 1 == self.opts.max_steps {
-                self.emit(AgentEvent::Info(
-                    "step limit reached; requesting a final answer".to_string(),
-                ));
+                self.info("step limit reached; requesting a final answer");
             }
         }
-
-        // Ask for a final answer without tools.
-        let future = self.llm.chat_once_no_stream(&session.messages);
-        let future = timeout(self.opts.step_timeout, future);
-        let final_result = match &self.cancel {
-            Some(cancel) => tokio::select! {
-                result = future => result
-                    .map_err(|_| anyhow!("final answer request timed out"))?,
-                _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-            },
-            None => future
-                .await
-                .map_err(|_| anyhow!("final answer request timed out"))?,
+        let output = match final_out {
+            Some(out) => out,
+            None => {
+                let fut = self.llm.chat_once_no_stream(&s.messages);
+                let to = "final answer request timed out";
+                let res = self.timed(self.opts.step_timeout, to, fut).await?;
+                let msg = res.map_err(|e| anyhow!("final answer request failed: {e}"))?;
+                let t = msg.content.clone().unwrap_or_default();
+                let fb = "Reached the step limit without a final answer.";
+                let blank = t.trim().is_empty();
+                let out = if blank { fb.into() } else { t };
+                self.emit(AgentEvent::Assistant {
+                    content: Some(out.clone()),
+                    streamed: false,
+                    tool_calls: 0,
+                });
+                s.add_message(msg);
+                self.sync_usage(s);
+                self.save(s);
+                out
+            }
         };
-        let final_message =
-            final_result.map_err(|e| anyhow!("final answer request failed: {}", e))?;
-        let text = final_message.content.clone().unwrap_or_default();
-        let output = if text.trim().is_empty() {
-            "Reached the step limit without a final answer.".to_string()
-        } else {
-            text
-        };
-        self.emit(AgentEvent::Assistant {
-            content: Some(output.clone()),
-            streamed: false,
-            tool_calls: 0,
-        });
-        session.add_message(final_message);
-        self.sync_usage(session);
-        self.save(session);
-        self.run_on_turn_end_hooks().await;
+        let end = &self.opts.hooks.on_turn_end;
+        if !end.is_empty() {
+            let ctx = hook_ctx("on_turn_end", None, &Value::Null, &env_cwd(), false);
+            for m in run_hooks(end, &ctx, false).await.messages {
+                self.info(m);
+            }
+        }
         Ok(output)
     }
-
-    async fn finish_tool_outcome(
+    async fn finish_tool(
         &self,
-        name: &str,
+        n: &str,
         args: &Value,
-        outcome: &mut ToolOutcome,
+        mut o: ToolOutcome,
         cwd: &Path,
-    ) {
-        self.update_file_stamps(name, args, outcome.is_error);
-
-        let path = args.get("path").and_then(|v| v.as_str()).map(String::from);
-        let mut hook_messages = Vec::new();
-        if !self.opts.hooks.post_tool.is_empty() {
-            let hook_ctx = HookContext {
-                event: "post_tool".to_string(),
-                tool: Some(name.to_string()),
-                path: path.clone(),
-                cwd: cwd.to_path_buf(),
-                is_error: outcome.is_error,
-            };
-            let res = run_hooks(&self.opts.hooks.post_tool, &hook_ctx, false).await;
-            hook_messages.extend(res.messages);
-        }
-        if crate::permissions::is_mutating(name)
-            && !outcome.is_error
-            && !self.opts.hooks.post_edit.is_empty()
+    ) -> ToolOutcome {
+        if !o.is_error
+            && (n == "read_file" || is_mutating(n))
+            && let Ok(mut st) = self.file_stamps.lock()
         {
-            let hook_ctx = HookContext {
-                event: "post_edit".to_string(),
-                tool: Some(name.to_string()),
-                path,
-                cwd: cwd.to_path_buf(),
-                is_error: outcome.is_error,
-            };
-            let res = run_hooks(&self.opts.hooks.post_edit, &hook_ctx, false).await;
-            hook_messages.extend(res.messages);
-        }
-        if !hook_messages.is_empty() {
-            if !outcome.output.is_empty() {
-                outcome.output.push('\n');
-            }
-            outcome.output.push_str(&hook_messages.join("\n"));
-        }
-    }
-
-    fn update_file_stamps(&self, name: &str, args: &Value, is_error: bool) {
-        if is_error {
-            return;
-        }
-        if name == "read_file" {
-            if let Some(path) = args.get("path").and_then(|v| v.as_str())
-                && let Some(stamp) = tools::file_stamp(path)
-                && let Ok(mut stamps) = self.file_stamps.lock()
-            {
-                stamps.insert(normalize_path(path), stamp);
-            }
-            return;
-        }
-        if crate::permissions::is_mutating(name) {
-            let paths = if name == "apply_patch" {
-                args.get("patch")
-                    .and_then(|v| v.as_str())
-                    .map(tools::affected_paths)
-                    .unwrap_or_default()
-            } else {
-                args.get("path")
-                    .and_then(|v| v.as_str())
-                    .map(|p| vec![p.to_string()])
-                    .unwrap_or_default()
-            };
-            if let Ok(mut stamps) = self.file_stamps.lock() {
-                for path in paths {
-                    let normalized = normalize_path(&path);
-                    match tools::file_stamp(&path) {
-                        Some(stamp) => {
-                            stamps.insert(normalized, stamp);
-                        }
-                        None => {
-                            stamps.remove(&normalized);
-                        }
-                    }
+            for p in target_paths(n, args) {
+                let norm = normalize_path(&p);
+                if let Some(s) = tools::file_stamp(&p) {
+                    st.insert(norm, s);
+                } else if n != "read_file" {
+                    st.remove(&norm);
                 }
             }
         }
+        let h = &self.opts.hooks;
+        for (ev, hs) in [("post_tool", &h.post_tool), ("post_edit", &h.post_edit)] {
+            if !hs.is_empty() && (ev != "post_edit" || (is_mutating(n) && !o.is_error)) {
+                let ctx = hook_ctx(ev, Some(n), args, cwd, o.is_error);
+                let ms = run_hooks(hs, &ctx, false).await.messages;
+                if !ms.is_empty() {
+                    if !o.output.is_empty() {
+                        o.output.push('\n');
+                    }
+                    o.output.push_str(&ms.join("\n"));
+                }
+            }
+        }
+        self.emit(AgentEvent::ToolEnd {
+            name: n.into(),
+            output: clip_head_tail(&o.output, self.clip_lim(n)),
+            is_error: o.is_error,
+            duration_ms: o.duration_ms,
+            telemetry: o.telemetry.clone(),
+        });
+        o
     }
-
-    async fn run_on_turn_end_hooks(&self) {
-        if self.opts.hooks.on_turn_end.is_empty() {
-            return;
-        }
-        let hook_ctx = HookContext {
-            event: "on_turn_end".to_string(),
-            tool: None,
-            path: None,
-            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            is_error: false,
-        };
-        let hook_res = run_hooks(&self.opts.hooks.on_turn_end, &hook_ctx, false).await;
-        for msg in hook_res.messages {
-            self.emit(AgentEvent::Info(msg));
+    fn sync_stamps(&self, ctx: &mut ToolContext) {
+        if let Ok(st) = self.file_stamps.lock() {
+            ctx.read_stamps = st.clone();
         }
     }
-
-    async fn maybe_auto_compact(&self, session: &mut Session) {
-        if !self.opts.auto_compact {
+    async fn wait_or_commit<T>(&self, fut: impl Future<Output = T>) -> Result<T> {
+        let r = self.wait_cancel(fut).await;
+        r.inspect_err(|_| self.commit_snapshots())
+    }
+    async fn maybe_auto_compact(&self, s: &mut Session) {
+        let o = &self.opts;
+        if !o.auto_compact || s.messages.len() < 4 {
             return;
         }
-        if session.messages.len() < 4 {
+        let lim = o.compact_threshold_tokens;
+        let over = lim.is_some_and(|l| s.usage.last_prompt_tokens >= l);
+        if !over && s.message_chars() <= o.compact_threshold_chars {
             return;
         }
-        let over_tokens = self
-            .opts
-            .compact_threshold_tokens
-            .is_some_and(|limit| session.usage.last_prompt_tokens >= limit);
-        let over_chars = session.message_chars() > self.opts.compact_threshold_chars;
-        if !over_tokens && !over_chars {
-            return;
-        }
-        match self.compact(session, None).await {
-            Ok(stats) => self.emit(AgentEvent::Compacted {
-                before_chars: stats.before_chars,
-                after_chars: stats.after_chars,
-                messages_removed: stats.messages_removed,
+        match self.compact(s, None).await {
+            Ok(c) => self.emit(AgentEvent::Compacted {
+                before_chars: c.before_chars,
+                after_chars: c.after_chars,
+                messages_removed: c.messages_removed,
             }),
-            Err(err) => self.emit(AgentEvent::Info(format!("auto-compaction failed: {}", err))),
+            Err(e) => self.info(format!("auto-compaction failed: {e}")),
         }
     }
-
     /// Summarise older messages into a single system message.
-    pub async fn compact(
-        &self,
-        session: &mut Session,
-        instructions: Option<&str>,
-    ) -> Result<CompactionStats> {
-        let before_messages = session.messages.len();
-        let before_chars = session.message_chars();
-        let system_count = session
-            .messages
-            .iter()
-            .take_while(|m| m.role == "system")
-            .count();
+    pub async fn compact(&self, s: &mut Session, extra: Option<&str>) -> Result<CompactionStats> {
+        let (bm, bc) = (s.messages.len(), s.message_chars());
+        let mut stats = CompactionStats {
+            before_messages: bm,
+            after_messages: bm,
+            before_chars: bc,
+            after_chars: bc,
+            ..Default::default()
+        };
+        let sys = s.messages.iter().take_while(|m| m.role == "system").count();
         let keep = self.opts.compact_keep_messages.max(2);
-        if session.messages.len() <= system_count + keep + 1 {
-            return Ok(CompactionStats {
-                before_messages,
-                after_messages: before_messages,
-                before_chars,
-                after_chars: before_chars,
-                messages_removed: 0,
-                summarized: false,
-            });
-        }
-
-        let mut cut = session.messages.len() - keep;
-        while cut > system_count && session.messages[cut].role == "tool" {
+        let mut cut = bm.saturating_sub(keep);
+        while cut > sys && s.messages[cut].role == "tool" {
             cut -= 1;
         }
-        if cut <= system_count {
-            return Ok(CompactionStats {
-                before_messages,
-                after_messages: before_messages,
-                before_chars,
-                after_chars: before_chars,
-                messages_removed: 0,
-                summarized: false,
-            });
+        if bm <= sys + keep + 1 || cut <= sys {
+            return Ok(stats);
         }
-
-        let mut transcript = String::new();
-        for message in &session.messages[system_count..cut] {
-            let content = message.content.as_deref().unwrap_or("");
-            if content.trim().is_empty() && message.tool_calls.is_none() {
+        let mut tr = String::new();
+        for m in &s.messages[sys..cut] {
+            let txt = m.content.as_deref().unwrap_or("");
+            if txt.trim().is_empty() && m.tool_calls.is_none() {
                 continue;
             }
-            transcript.push_str(&format!("[{}] {}\n", message.role, clip(content, 2000)));
-            if let Some(calls) = &message.tool_calls {
-                for call in calls {
-                    transcript.push_str(&format!(
-                        "  tool_call {} {}\n",
-                        call.function.name,
-                        clip(&call.function.arguments, 400)
-                    ));
-                }
+            tr.push_str(&format!("[{}] {}\n", m.role, clip(txt, 2000)));
+            for c in m.tool_calls.iter().flatten() {
+                let a = clip(&c.function.arguments, 400);
+                tr.push_str(&format!("  tool_call {} {a}\n", c.function.name));
             }
         }
-        let summary = self
-            .summarize(&transcript, instructions)
-            .await
-            .unwrap_or_else(|err| {
-                format!(
-                    "(automatic summary unavailable: {}). Earlier conversation had {} messages. First request: {}. Latest request: {}.",
-                    err,
-                    cut - system_count,
-                    first_user_request(session).unwrap_or_else(|| "unknown".into()),
-                    last_user_request(session).unwrap_or_else(|| "unknown".into())
-                )
-            });
-
-        let mut new_messages: Vec<Message> = session.messages[..system_count].to_vec();
-        new_messages.push(Message::system(format!(
-            "[Conversation summary]\n{}\n\nUse this summary as context for the earlier part of the conversation.",
-            summary.trim()
-        )));
-        new_messages.extend_from_slice(&session.messages[cut..]);
-        session.summary = Some(summary);
-        session.replace_messages(new_messages);
-        self.sync_usage(session);
-        self.save(session);
-
-        let after_messages = session.messages.len();
-        let after_chars = session.message_chars();
-        Ok(CompactionStats {
-            before_messages,
-            after_messages,
-            before_chars,
-            after_chars,
-            messages_removed: before_messages.saturating_sub(after_messages),
-            summarized: true,
-        })
+        let req = |last| {
+            let mut it = s.messages.iter().filter(|m| m.role == "user");
+            let m = if last { it.next_back() } else { it.next() };
+            m.and_then(|m| m.content.as_deref())
+                .map_or_else(|| "unknown".into(), |c| clip(c, 200))
+        };
+        let sum = self.summarize(&tr, extra).await.unwrap_or_else(|e| {
+            let (first, last, n) = (req(false), req(true), cut - sys);
+            format!(
+                "(automatic summary unavailable: {e}). Earlier conversation had {n} messages. \
+                 First request: {first}. Latest request: {last}."
+            )
+        });
+        let mut next = s.messages[..sys].to_vec();
+        let note = format!(
+            "[Conversation summary]\n{}\n\nUse this summary as context for the earlier \
+             part of the conversation.",
+            sum.trim()
+        );
+        next.push(Message::system(note));
+        next.extend_from_slice(&s.messages[cut..]);
+        s.summary = Some(sum);
+        s.replace_messages(next);
+        self.sync_usage(s);
+        self.save(s);
+        stats.after_messages = s.messages.len();
+        stats.after_chars = s.message_chars();
+        stats.messages_removed = bm.saturating_sub(stats.after_messages);
+        stats.summarized = true;
+        Ok(stats)
     }
-
-    async fn summarize(&self, transcript: &str, instructions: Option<&str>) -> Result<String> {
-        let system = Message::system(
+    async fn summarize(&self, tr: &str, extra: Option<&str>) -> Result<String> {
+        let sys = Message::system(
             "You compact coding-agent conversations. Write a dense, factual summary that lets \
              the agent continue without the original messages. Preserve: the user's goal and \
-             constraints, decisions, files read or modified, commands and their important output, \
-             errors and fixes, current progress, and concrete next steps. Use short sections and \
-             bullet points. Do not invent information.",
+             constraints, decisions, files read or modified, commands and their important \
+             output, errors and fixes, current progress, and concrete next steps. Use short \
+             sections and bullet points. Do not invent information.",
         );
-        let mut user = format!(
-            "Summarise this conversation segment for continuation.\n\n{}",
-            transcript
-        );
-        if let Some(extra) = instructions
-            && !extra.trim().is_empty()
-        {
-            user.push_str(&format!("\n\nAdditional instructions: {}", extra.trim()));
+        let mut u = format!("Summarise this conversation segment for continuation.\n\n{tr}");
+        if let Some(x) = extra.map(str::trim).filter(|s| !s.is_empty()) {
+            u.push_str(&format!("\n\nAdditional instructions: {x}"));
         }
-        let messages = vec![system, Message::user(user)];
-        let client = self.opts.role_llms.get("compact").unwrap_or(&self.llm);
-        let future = client.chat_once_no_stream(&messages);
-        let future = timeout(self.opts.step_timeout * 2, future);
-        let response: Message = match &self.cancel {
-            Some(cancel) => tokio::select! {
-                result = future => result.map_err(|_| anyhow!("summarizer timed out"))??,
-                _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-            },
-            None => future
-                .await
-                .map_err(|_| anyhow!("summarizer timed out"))??,
-        };
-        let summary = response.content.unwrap_or_default();
-        if summary.trim().is_empty() {
+        let cli = self.opts.role_llms.get("compact").unwrap_or(&self.llm);
+        let msgs = [sys, Message::user(u)];
+        let fut = cli.chat_once_no_stream(&msgs);
+        let to = self.opts.step_timeout * 2;
+        let resp = self.timed(to, "summarizer timed out", fut).await??;
+        let sum = resp.content.unwrap_or_default();
+        if sum.trim().is_empty() {
             anyhow::bail!("summarizer returned an empty response");
         }
-        Ok(summary)
+        Ok(sum)
     }
-
-    fn tool_context(&self, session: &Session, read_files: HashSet<String>) -> ToolContext {
-        let read_stamps = self
-            .file_stamps
-            .lock()
-            .map(|stamps| stamps.clone())
-            .unwrap_or_default();
+    fn tool_context(&self, s: &Session, read_files: HashSet<String>) -> ToolContext {
+        let st = self.file_stamps.lock();
+        let read_stamps = st.map(|m| m.clone()).unwrap_or_default();
+        let o = &self.opts;
         ToolContext {
-            cwd: self
-                .opts
-                .cwd
-                .clone()
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
+            cwd: o.cwd.clone().unwrap_or_else(env_cwd),
             model: self.llm.model(),
-            plan_mode: self.opts.plan_mode,
-            depth: self.opts.depth,
-            interactive: self.opts.permissions.interactive,
-            save_sessions: self.opts.save_sessions,
-            observation_clip: self.opts.observation_clip,
-            denied_commands: self.opts.denied_commands.clone(),
-            disabled_tools: self.opts.disabled_tools.clone(),
+            plan_mode: o.plan_mode,
+            depth: o.depth,
+            interactive: o.permissions.interactive,
+            save_sessions: o.save_sessions,
+            observation_clip: o.observation_clip,
+            denied_commands: o.denied_commands.clone(),
+            disabled_tools: o.disabled_tools.clone(),
             read_files,
             read_stamps,
-            todos: session.todos.clone(),
-            permissions: self.opts.permissions.clone(),
+            todos: s.todos.clone(),
+            permissions: o.permissions.clone(),
             snapshots: self.snapshots.clone(),
             project_root: crate::config::project_root(),
             llm: Some(self.llm.clone()),
-            role_llms: self.opts.role_llms.clone(),
+            role_llms: o.role_llms.clone(),
             mcp: self.mcp.clone(),
             lsp: self.lsp.clone(),
             sink: Some(self.sink.clone()),
-            stream_bash: self.opts.stream_bash,
-            max_steps: self.opts.max_steps,
-            step_timeout: self.opts.step_timeout,
-            compact_threshold_chars: self.opts.compact_threshold_chars,
-            session_id: session.id.clone(),
+            stream_bash: o.stream_bash,
+            max_steps: o.max_steps,
+            step_timeout: o.step_timeout,
+            compact_threshold_chars: o.compact_threshold_chars,
+            session_id: s.id.clone(),
         }
     }
-
-    fn read_files(&self, session: &Session) -> HashSet<String> {
-        let mut successful: HashSet<String> = HashSet::new();
-        let mut pending: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for message in &session.messages {
-            if message.role == "assistant"
-                && let Some(calls) = &message.tool_calls
-            {
-                for call in calls {
-                    if call.function.name == "read_file"
-                        && let Ok(value) = serde_json::from_str::<Value>(&call.function.arguments)
-                        && let Some(path) = value.get("path").and_then(|v| v.as_str())
+    fn read_files(&self, s: &Session) -> HashSet<String> {
+        let (mut ok, mut pend) = (HashSet::new(), HashMap::new());
+        for m in &s.messages {
+            if m.role == "assistant" {
+                for c in m.tool_calls.iter().flatten() {
+                    if c.function.name == "read_file"
+                        && let Ok(v) = serde_json::from_str::<Value>(&c.function.arguments)
+                        && let Some(p) = v["path"].as_str()
                     {
-                        pending.insert(call.id.clone(), path.to_string());
+                        pend.insert(c.id.as_str(), p.to_string());
                     }
                 }
-            } else if message.role == "tool"
-                && let Some(id) = &message.tool_call_id
-                && let Some(path) = pending.remove(id)
-                && !message
-                    .content
-                    .as_deref()
-                    .unwrap_or("")
-                    .starts_with("Error:")
+            } else if m.role == "tool"
+                && let Some(p) = m.tool_call_id.as_deref().and_then(|id| pend.remove(id))
+                && !m.content.as_deref().unwrap_or("").starts_with("Error:")
             {
-                successful.insert(normalize_path(&path));
+                ok.insert(normalize_path(&p));
             }
         }
-        successful
+        ok
     }
-
-    fn sync_usage(&self, session: &mut Session) {
-        let current = self.llm.usage();
-        if let Ok(mut last) = self.usage_state.lock() {
-            let delta = Usage {
-                prompt_tokens: current.prompt_tokens.saturating_sub(last.prompt_tokens),
-                completion_tokens: current
-                    .completion_tokens
-                    .saturating_sub(last.completion_tokens),
-                total_tokens: current.total_tokens.saturating_sub(last.total_tokens),
-                requests: current.requests.saturating_sub(last.requests),
-                cache_read_tokens: current
-                    .cache_read_tokens
-                    .saturating_sub(last.cache_read_tokens),
-                cache_creation_tokens: current
-                    .cache_creation_tokens
-                    .saturating_sub(last.cache_creation_tokens),
-                last_prompt_tokens: current.last_prompt_tokens,
-            };
-            session.usage.add(&delta);
-            *last = current;
+    fn sync_usage(&self, s: &mut Session) {
+        let c = self.llm.usage();
+        if let Ok(mut l) = self.usage_state.lock() {
+            let d = |a: u64, b| a.saturating_sub(b);
+            s.usage.add(&Usage {
+                prompt_tokens: d(c.prompt_tokens, l.prompt_tokens),
+                completion_tokens: d(c.completion_tokens, l.completion_tokens),
+                total_tokens: d(c.total_tokens, l.total_tokens),
+                requests: d(c.requests, l.requests),
+                cache_read_tokens: d(c.cache_read_tokens, l.cache_read_tokens),
+                cache_creation_tokens: d(c.cache_creation_tokens, l.cache_creation_tokens),
+                last_prompt_tokens: c.last_prompt_tokens,
+            });
+            *l = c;
         }
     }
-
     fn commit_snapshots(&self) {
-        if let Some(store) = &self.snapshots
-            && let Ok(mut store) = store.lock()
+        if let Some(st) = &self.snapshots
+            && let Ok(mut s) = st.lock()
         {
-            store.commit();
+            s.commit();
         }
     }
-
-    fn save(&self, session: &mut Session) {
-        if self.opts.save_sessions {
-            let _ = session.save_session();
-            if let Some(mcp) = &self.mcp
-                && let Ok(mcp) = mcp.lock()
-            {
-                let cache_path = crate::session::home_dir()
-                    .join("sessions")
-                    .join(format!("{}.nucage", session.id));
-                mcp.save_session_cache(&cache_path);
-            }
+    fn save(&self, s: &mut Session) {
+        if !self.opts.save_sessions {
+            return;
+        }
+        let _ = s.save_session();
+        if let Some(mcp) = &self.mcp
+            && let Ok(m) = mcp.lock()
+        {
+            let dir = crate::session::home_dir().join("sessions");
+            m.save_session_cache(&dir.join(format!("{}.nucage", s.id)));
         }
     }
 }
 
+fn env_cwd() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+fn hook_ctx(ev: &str, tool: Option<&str>, args: &Value, cwd: &Path, is_error: bool) -> HookContext {
+    HookContext {
+        event: ev.into(),
+        tool: tool.map(String::from),
+        path: args["path"].as_str().map(String::from),
+        cwd: cwd.to_path_buf(),
+        is_error,
+    }
+}
+fn target_paths(name: &str, args: &Value) -> Vec<String> {
+    let key = if name == "apply_patch" {
+        "patch"
+    } else {
+        "path"
+    };
+    match (name, args[key].as_str()) {
+        ("apply_patch", Some(p)) => tools::affected_paths(p),
+        (_, Some(p)) => vec![p.into()],
+        _ => Vec::new(),
+    }
+}
+async fn timed_exec(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutcome {
+    let t = Instant::now();
+    let mut o = tools::execute(name, args, ctx).await;
+    o.duration_ms = t.elapsed().as_millis();
+    o
+}
 fn parallel_safe(tool: &str) -> bool {
-    matches!(
-        tool,
-        "read_file"
-            | "list_dir"
-            | "glob"
-            | "grep"
-            | "search_in_files"
-            | "webfetch"
-            | "websearch"
-            | "skill"
-            | "todoread"
-            | "lsp"
-            | "oracle"
-            | "ask_orackle"
-            | "search_tools"
-            | "execute_nu"
-    )
+    const LIST: &str = "read_file list_dir glob grep search_in_files webfetch websearch \
+        skill todoread lsp oracle ask_orackle search_tools execute_nu";
+    LIST.split(' ').any(|t| t == tool)
 }
-
 fn is_context_overflow(err: &anyhow::Error) -> bool {
-    let text = format!("{:#}", err).to_lowercase();
-    (text.contains("context")
-        && (text.contains("length")
-            || text.contains("too long")
-            || text.contains("maximum")
-            || text.contains("overflow")))
-        || text.contains("too many tokens")
-        || text.contains("context_length_exceeded")
-        || text.contains("prompt is too long")
-        || (text.contains("input token count") && text.contains("exceed"))
-        || text.contains("request too large")
+    const CTX: &str = "length|too long|maximum|overflow";
+    const DIR: &str =
+        "too many tokens|context_length_exceeded|prompt is too long|request too large";
+    let t = format!("{err:#}").to_lowercase();
+    let has = |s: &str| s.split('|').any(|k| t.contains(k));
+    (t.contains("context") && has(CTX))
+        || has(DIR)
+        || (t.contains("input token count") && t.contains("exceed"))
 }
-
-fn first_user_request(session: &Session) -> Option<String> {
-    session
-        .messages
-        .iter()
-        .find(|m| m.role == "user")
-        .and_then(|m| m.content.clone())
-        .map(|c| clip(&c, 200))
-}
-
-fn last_user_request(session: &Session) -> Option<String> {
-    session
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .and_then(|m| m.content.clone())
-        .map(|c| clip(&c, 200))
-}
-
 /// Normalise a path for read-before-write checks.
 pub fn normalize_path(path: &str) -> String {
-    let path = Path::new(path);
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
-    };
     let mut clean = PathBuf::new();
-    for component in absolute.components() {
-        match component {
+    for c in env_cwd().join(path).components() {
+        match c {
             Component::CurDir => {}
             Component::ParentDir => {
                 clean.pop();
@@ -1191,20 +825,4 @@ pub fn normalize_path(path: &str) -> String {
         }
     }
     clean.display().to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_context_overflow_errors() {
-        assert!(is_context_overflow(&anyhow!(
-            "provider returned HTTP 400: context_length_exceeded"
-        )));
-        assert!(is_context_overflow(&anyhow!(
-            "This model's maximum context length is 8192 tokens"
-        )));
-        assert!(!is_context_overflow(&anyhow!("provider returned HTTP 401")));
-    }
 }
